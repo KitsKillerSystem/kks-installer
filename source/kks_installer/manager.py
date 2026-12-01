@@ -36,6 +36,7 @@ from .managed_engine import ManagedEngine, LegacyDescriptor, LEGACY_STATE
 from .equipment import FULL, NAMING_PROFILES
 from .perks import ON, PERK_PROFILES
 from .migration import inspect_original, consent_token
+from .i18n_baseline import MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 from .engine import is_digest
 
 STATE = ".kks-manager"
@@ -1234,6 +1235,11 @@ class Manager:
                     engine._run_locked("repair" if operation == "repair" else "install")
                     self._verify_installed(new, skip_exe=True)
                     self._publish(plan, self._after_state(plan, True), "installed")
+                    if operation == "install":
+                        if active:
+                            self.log(PREVIOUS_KKS_BASELINE)
+                        elif prepared["migrated"]:
+                            self.log(MODIFIED_BASELINE_SAVED)
                     return {
                         "status": "installed",
                         "message": engine.release.name + " installed and verified.",

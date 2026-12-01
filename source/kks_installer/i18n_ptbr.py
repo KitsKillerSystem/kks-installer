@@ -1,7 +1,9 @@
 """Brazilian Portuguese UI; game language remains package-bound."""
-from .i18n_baseline import WARNING, HELP
+from .i18n_baseline import WARNING, HELP, MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 
 PTBR = {
+    MODIFIED_BASELINE_SAVED: "As alterações existentes de interface ou ordenação foram salvas. Restaurar estado inicial retorna os arquivos gerenciados pelo KKS a esse estado.",
+    PREVIOUS_KKS_BASELINE: "Uma instalação anterior do KKS foi detectada. O histórico de recuperação foi mantido. Restaurar estado inicial usa o estado registrado para esta versão do jogo.",
     "Language": "Idioma",
     "CONTENT\nINSTALLER": "INSTALADOR\nDE CONTEÚDO",
     "A BETTER-ORDERED WASTELAND.": "ORDEM NA TERRA DEVASTADA.",

@@ -3,7 +3,12 @@
 WARNING = "KKS found existing modifications in resources it needs to update. These may belong to another interface, sorting, or icon mod.\n\nKKS will preserve your current state as the installation baseline before replacing the resources it requires. Restore Baseline can later return KKS-managed resources to this state.\n\nContinue with KKS installation?"
 HELP = "Returns KKS-managed files to the state they were in before KKS was installed."
 
+MODIFIED_BASELINE_SAVED = "Existing interface or sorting changes were saved. Restore Baseline returns KKS-managed files to that state."
+PREVIOUS_KKS_BASELINE = "Previous KKS installation detected. Recovery history was kept, and Restore Baseline uses the recorded state for this game build."
+
 DE = {
+    MODIFIED_BASELINE_SAVED: "Vorhandene Interface- oder Sortieränderungen wurden gesichert. Mit „Ausgangszustand wiederherstellen“ kehren die von KKS verwalteten Dateien zu diesem Zustand zurück.",
+    PREVIOUS_KKS_BASELINE: "Eine frühere KKS-Installation wurde erkannt. Der Wiederherstellungsverlauf bleibt erhalten. „Ausgangszustand wiederherstellen“ nutzt den gespeicherten Zustand für diese Spielversion.",
     "Restore Baseline before switching the KKS content language": "Vor dem Wechsel der KKS-Inhaltssprache den Ausgangszustand wiederherstellen",
     "Restore Baseline before selecting a package that removes managed game targets": "Vor der Auswahl eines Pakets mit weniger verwalteten Spieldateien den Ausgangszustand wiederherstellen",
     "Baseline restoration is still available.": "Der Ausgangszustand kann weiterhin wiederhergestellt werden.",
@@ -22,6 +27,8 @@ DE = {
     "Installation cancelled. Game files were not changed.": "Installation abgebrochen. Spieldateien wurden nicht geändert.",
 }
 FR = {
+    MODIFIED_BASELINE_SAVED: "Les modifications existantes de l’interface ou du tri ont été sauvegardées. « Restaurer l’état initial » ramène les fichiers gérés par KKS à cet état.",
+    PREVIOUS_KKS_BASELINE: "Une installation précédente de KKS a été détectée. L’historique de restauration a été conservé. « Restaurer l’état initial » utilise l’état enregistré pour cette version du jeu.",
     "Restore Baseline before switching the KKS content language": "Restaurez l’état initial avant de changer la langue du contenu KKS",
     "Restore Baseline before selecting a package that removes managed game targets": "Restaurez l’état initial avant de choisir un paquet qui réduit les fichiers gérés",
     "Baseline restoration is still available.": "La restauration de l’état initial reste disponible.",
@@ -40,6 +47,8 @@ FR = {
     "Installation cancelled. Game files were not changed.": "Installation annulée. Les fichiers du jeu n’ont pas été modifiés.",
 }
 RU = {
+    MODIFIED_BASELINE_SAVED: "Существующие изменения интерфейса или сортировки сохранены. «Восстановить исходное состояние» вернёт управляемые KKS файлы к этому состоянию.",
+    PREVIOUS_KKS_BASELINE: "Обнаружена предыдущая установка KKS. История восстановления сохранена. «Восстановить исходное состояние» использует состояние, записанное для этой версии игры.",
     "Restore Baseline before switching the KKS content language": "Восстановите исходное состояние перед сменой языка контента KKS",
     "Restore Baseline before selecting a package that removes managed game targets": "Восстановите исходное состояние перед выбором пакета с меньшим набором управляемых файлов",
     "Baseline restoration is still available.": "Восстановление исходного состояния по-прежнему доступно.",

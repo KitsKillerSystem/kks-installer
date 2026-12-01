@@ -7,6 +7,7 @@ from tkinter import ttk, filedialog, messagebox
 from ._application import APP_VERSION
 from .i18n import translate, load_language, save_language, LANGUAGE_NAMES, CONTENT_HINTS
 from .manager import Manager
+from .engine import VERIFYING_BUILD
 from .platforms import discover
 from .windows_drop import enable_file_drop
 from .equipment import FULL, LABELS
@@ -745,8 +746,21 @@ class App:
         )
 
         def work():
+            build_check_reported = False
+            previous_status = None
+
+            def log_progress(text):
+                nonlocal build_check_reported, previous_status
+                if text == VERIFYING_BUILD:
+                    if build_check_reported:
+                        return
+                    build_check_reported = True
+                if text != previous_status:
+                    self.events.put(("log", text))
+                    previous_status = text
+
             try:
-                manager = Manager(game, lambda text: self.events.put(("log", text)))
+                manager = Manager(game, log_progress)
                 release = (
                     manager.package(selected)
                     if selected and action not in ("select", "restore", "recover", "repair", "play")

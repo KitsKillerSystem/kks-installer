@@ -12,6 +12,7 @@ from .ba2 import BA2, hash_file
 from .platforms import SafetyError, safe_path, operation_lock, game_guard, game_running
 
 STATE = ".kks-installer-1.0.0"
+VERIFYING_BUILD = "Verifying the supported game build…"
 DIGITS = set("0123456789abcdef")
 
 
@@ -156,7 +157,7 @@ class Installer:
         return file_hash(self.target(relative))
 
     def _identity(self, *, skip_exe=False):
-        self.log("Verifying the supported game build…")
+        self.log(VERIFYING_BUILD)
         for item in self.release.data["identity"]:
             if skip_exe and item["path"] == "Fallout76.exe":
                 continue

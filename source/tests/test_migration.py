@@ -11,6 +11,7 @@ from certify_archives import certificate
 from kks_installer.ba2 import BA2, ArchiveError
 from kks_installer.engine import digest
 from kks_installer.migration import CATALOG
+from kks_installer.i18n_baseline import MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 from kks_installer.packages import CONFIG, FONT, LOCALIZATION
 from kks_installer.platforms import SafetyError
 from package_fixture import PackageFixture
@@ -85,11 +86,15 @@ class MigrationTests(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(table([(1, b"custom sorting name")]))
         before = self.fx.snapshot()
+        messages = []
+        self.m.log = messages.append
         self.install()
+        self.assertEqual(messages.count(MODIFIED_BASELINE_SAVED), 1)
         first_baseline = self.m._read_state()["active"]["baseline"]
         package, _, _ = self.fx.build(5)
         later = self.m.select(package)
         self.m.run("install", later)
+        self.assertEqual(messages.count(PREVIOUS_KKS_BASELINE), 1)
         self.assertEqual(self.m._read_state()["active"]["baseline"], first_baseline)
         after = self.fx.snapshot()
         (self.fx.game / CONFIG).write_bytes(self.fx.raw_originals[CONFIG])
