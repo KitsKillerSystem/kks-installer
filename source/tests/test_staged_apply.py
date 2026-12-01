@@ -194,6 +194,7 @@ class StagedApplyTests(unittest.TestCase):
         self.deliver(installed())
         release = SimpleNamespace(
             manifest_digest="newer", name="KKS update", files={},
+            installer_plate=None,
             manifest={"game": {"language": "en"}, "equipment_naming": {},
                       "perk_cards": {}, "string_modes": {}},
         )
