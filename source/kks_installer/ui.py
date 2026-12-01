@@ -27,12 +27,13 @@ DARK = "#23271f"
 
 
 class _Poster:
-    """One approved image, tiled only through its quiet paper/upper-spine bands."""
+    """Display the default poster or the selected package's verified plate."""
     def __init__(self, root):
         self.root, self.canvases, self.labels = root, [], []
         original = tk.PhotoImage(file=str(Path(__file__).resolve().parent / "assets" / "halloween-plate.png"))
         # Separate calls preserve detail; a combined Tk copy would subsample first.
-        self.base = original.zoom(2, 2).subsample(3, 3)
+        self.default = original.zoom(2, 2).subsample(3, 3)
+        self.base = self.default
         self.image = self.base
         self.size = None
         self.repaint_pending = None
@@ -76,10 +77,29 @@ class _Poster:
     def resize(self, event):
         if event.widget is not self.root or event.width < 400 or event.height < 660:
             return
-        size = (event.width, event.height)
+        self.render(event.width, event.height)
+
+    def show_plate(self, plate):
+        base = self.default
+        if plate is not None:
+            try:
+                original = tk.PhotoImage(master=self.root, data=plate, format="png")
+                base = original.zoom(2, 2).subsample(3, 3)
+            except tk.TclError:
+                pass
+        if base is self.base:
+            return
+        self.base = self.image = base
+        size, self.size = self.size, None
+        if size is not None:
+            self.render(*size)
+        else:
+            self.request_refresh()
+
+    def render(self, width, height):
+        size = (width, height)
         if size == self.size:
             return
-        width, height = size
         result = tk.PhotoImage(width=width, height=height)
         sw, sh = self.base.width(), self.base.height()
         # Preserve the whole left illustration, outer frame and corner leaves.
@@ -752,6 +772,7 @@ class App:
                                 "equipment_naming" in release.manifest,
                                 "perk_cards" in release.manifest,
                                 "string_modes" in release.manifest,
+                                release.installer_plate,
                             ),
                         )
                     )
@@ -814,6 +835,7 @@ class App:
                     continue
                 if kind == "selected":
                     self.selected, name, file_count, language = data[:4]
+                    self.poster.show_plate(data[7] if len(data) > 7 else None)
                     self.naming_available = bool(len(data) > 4 and data[4])
                     self.naming_value.set(self.t(LABELS[self.initial_naming] if self.naming_available else LABELS[FULL]))
                     self.perks_available = bool(len(data) > 5 and data[5])

@@ -2,7 +2,8 @@ from copy import deepcopy
 import json, struct, tempfile, unittest, zipfile
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from kks_installer.packages import import_package, SignedRelease, MAX_ASSET
+from kks_installer.packages import import_package, SignedRelease, MAX_ASSET, INSTALLER_PLATE
+from kks_installer.engine import digest
 from kks_installer.platforms import SafetyError
 from package_fixture import PackageFixture
 
@@ -31,6 +32,21 @@ class PackageTests(unittest.TestCase):
         r = import_package(self.fx.a, self.base / "cache", self.fx.keys)
         r.verify_payloads()
         self.assertEqual(len(r.files), 5)
+        self.assertIsNone(r.installer_plate)
+
+    def test_plate_is_signed_separately_and_never_written_to_the_package_cache(self):
+        plate = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR" + struct.pack(">II", 1448, 1086) + bytes(9)
+        manifest = deepcopy(self.fx.manifest)
+        manifest.update(minimum_installer_version="1.10.1",
+                        installer_plate={"sha256": digest(plate), "size": len(plate)})
+        self.fx.write(self.bad, manifest, self.fx.payloads, extra=[(INSTALLER_PLATE, plate)])
+        cache = self.base / "theme-cache"
+        release = import_package(self.bad, cache, self.fx.keys)
+        self.assertEqual(release.installer_plate, plate)
+        self.assertNotIn(INSTALLER_PLATE, release.files)
+        self.assertFalse(any(cache.rglob("plate.png")))
+        self.fx.write(self.bad, manifest, self.fx.payloads, extra=[(INSTALLER_PLATE, plate[:-1] + b"x")])
+        self.reject()
 
     def test_unsupported_or_extra_manifest_fields(self):
         cases = [
