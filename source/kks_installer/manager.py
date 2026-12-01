@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 import json
+import os
 import re
 import shutil
 import uuid
@@ -25,6 +26,7 @@ from .packages import (
     fields,
     integer,
     MAX_MANIFEST,
+    LOCALIZATION,
     ARCHIVES,
     STRINGS,
     archive_members,
@@ -498,6 +500,25 @@ class Manager:
                 engine._backup_path(record["before"])
         return engine
 
+    def _retained_archive_backup(self, old, target, entry):
+        path = entry["path"]
+        historical = old.certified.by_path.get(path)
+        demand(
+            isinstance(old.certified, SignedRelease) and historical is not None
+            and historical["kind"] == target["kind"] == "archive" and path != LOCALIZATION
+            and historical["vanilla_sha256"] == target["vanilla_sha256"],
+            "The game update left an archive from a different build in place: " + path,
+        )
+        receipt = old._receipt()["files"][path]
+        demand(
+            entry["before"] == receipt["after"] == old.release.by_path[path]["after_sha256"]
+            and entry["after"] == receipt["before"] and entry["before"] != entry["after"],
+            "Retained archive does not match the previous installation receipt: " + path,
+        )
+        source = old._backup_path(entry["after"])
+        inspect_original(source, target)
+        return source
+
     def _reconcile_inputs(self, package, ref, *, skip_exe=False):
         old = self._historical_data(ref)
         demand(
@@ -506,13 +527,19 @@ class Manager:
         )
         new = ManagedEngine(self.root, package, self.log, state_name=STATE + "/preflight")
         new._identity(skip_exe=skip_exe)
+        cleanup, restored_archives = [], {}
         for path in archive_members(package.manifest["profile"]):
             target = package.by_path[path]
             current = new.current(path)
             demand(current is not None, "Required archive is missing: " + path)
             if current != target["vanilla_sha256"] and path in old.release.by_path:
                 previous = old.release.by_path[path]
-                demand(current != previous["after_sha256"] and current != old.certified.by_path[path]["vanilla_sha256"],
+                if current == previous["after_sha256"]:
+                    entry = {"path": path, "before": current, "after": old._receipt()["files"][path]["before"]}
+                    restored_archives[path] = self._retained_archive_backup(old, target, entry)
+                    cleanup.append(entry)
+                    continue
+                demand(current != old.certified.by_path[path]["vanilla_sha256"],
                        "The game update left an old archive in place: " + path)
                 archive = BA2(new.target(path))
                 old_assets = {a["name"]: a["sha256"] for a in previous["assets"]}
@@ -522,7 +549,6 @@ class Manager:
                         demand(h != old_assets[asset["name"]] or h == asset["vanilla_sha256"],
                                "Old KKS resources remain in an updated archive. Verify the game before establishing a new baseline: " + path)
             inspect_original(new.target(path), target)
-        cleanup = []
         for path in sorted(content_strings(package)):
             current = new.current(path)
             target = package.by_path[path]
@@ -536,7 +562,7 @@ class Manager:
                     + path
                 )
             cleanup.append({"path": path, "before": current, "after": after})
-        return old, new, cleanup
+        return old, new, cleanup, restored_archives
 
     def _cleanup(self, plan, *, skip_exe=True):
         """Forward recovery only: never reintroduce an old override on a new build."""
@@ -544,15 +570,23 @@ class Manager:
         old = self._historical_data(plan["old"])
         engine = self._engine(plan["new"])
         engine._identity(skip_exe=skip_exe)
-        for path in archive_members(package.manifest["profile"]):
-            demand(
-                engine.current(path) == plan["baseline"]["originals"][path],
-                "New baseline archive changed during reconciliation",
-            )
+        archives = archive_members(package.manifest["profile"])
+        retained = {entry["path"]: entry for entry in plan["cleanup"] if entry["path"] in archives}
+
+        def verify_archives():
+            for path in archives:
+                allowed = {plan["baseline"]["originals"][path]}
+                if path in retained:
+                    allowed.add(retained[path]["before"])
+                demand(engine.current(path) in allowed, "Archive changed during reconciliation: " + path)
+
+        verify_archives()
+        backups = {path: self._retained_archive_backup(old, package.by_path[path], entry)
+                   for path, entry in retained.items()}
         for entry in plan["cleanup"]:
             demand(
                 engine.current(entry["path"]) in (entry["before"], entry["after"]),
-                "An outside writer changed a string table during reconciliation",
+                "An outside writer changed a managed file during reconciliation",
             )
             if entry["before"] != entry["after"]:
                 backup = self.saved(
@@ -566,19 +600,23 @@ class Manager:
             if entry["before"] == entry["after"] or engine.current(entry["path"]) == entry["after"]:
                 continue
             engine._identity(skip_exe=True)
-            for path in archive_members(package.manifest["profile"]):
-                demand(
-                    engine.current(path) == plan["baseline"]["originals"][path],
-                    "New game archive changed during cleanup",
-                )
+            verify_archives()
             path = self.path(entry["path"])
-            demand(
-                hash_file(path) == entry["before"],
-                "String override changed during cleanup",
-            )
-            path.unlink()
-            sync_directory(path.parent)
-            self.event("override_retired", {"index": index, "path": entry["path"]})
+            if entry["path"] in backups:
+                stage = self.saved(f"preflight/{plan['transaction']}/{index}-{uuid.uuid4().hex}.ba2")
+                verified_copy(backups[entry["path"]], stage, entry["after"])
+                engine._identity(skip_exe=True)
+                verify_archives()
+                demand(hash_file(path) == entry["before"], "Retained archive changed during cleanup")
+                os.replace(stage, path)
+                sync_directory(path.parent)
+                demand(hash_file(path) == entry["after"], "Retained archive restoration failed verification")
+                self.event("retained_archive_restored", {"index": index, "path": entry["path"]})
+            else:
+                demand(hash_file(path) == entry["before"], "String override changed during cleanup")
+                path.unlink()
+                sync_directory(path.parent)
+                self.event("override_retired", {"index": index, "path": entry["path"]})
         self._verify_vanilla(plan, engine)
 
     def _sequence(self, package, state, active=None):
@@ -639,8 +677,8 @@ class Manager:
         if active and selected and fingerprint(self._release(active)) != fingerprint(selected):
             selected.verify_payloads()
             self._sequence(selected, state, active)
-            old, new_engine, cleanup = self._reconcile_inputs(selected, active)
-            migration = new_engine.migration_info(ignore_loose=True)
+            old, new_engine, cleanup, restored = self._reconcile_inputs(selected, active)
+            migration = new_engine.migration_info(ignore_loose=True, restored_archives=restored)
             return dict(
                 result,
                 status="update_available",
@@ -653,10 +691,15 @@ class Manager:
                 qa_status=selected.manifest["qa"]["status"],
                 existing_modifications=migration["overlaps"],
                 baseline_modified=migration["modified"],
-                confirmation_token=consent_token(self.root, selected, migration["originals"]),
+                confirmation_token=consent_token(
+                    self.root, selected, migration["originals"],
+                    projected_archives=migration["projected_archives"],
+                ),
                 message="The new game baseline is verified. Install will retire "
-                + str(sum(e["before"] != e["after"] for e in cleanup))
-                + " old KKS string overrides, preserve the old backups, and install this complete package. No old game archives will be restored.",
+                + str(sum(e["before"] != e["after"] and e["path"] not in restored for e in cleanup))
+                + " old KKS string overrides, preserve the old backups, and install this complete package."
+                + (" Retained KKS archives with unchanged native identity will return to their recorded pre-KKS state first."
+                   if restored else ""),
             )
         current = None
         if active:
@@ -776,9 +819,9 @@ class Manager:
             launch_game(self.root)
         return {"status": "launched", "message": "Fallout 76 launch requested through Steam."}
 
-    def _preflight_output(self, package, old, tx, cleanup=None):
+    def _preflight_output(self, package, old, tx, cleanup=None, restored_archives=None):
         package.verify_payloads()
-        originals, outputs = {}, {}
+        originals, sources, outputs = {}, {}, {}
         overlaps = []
         migrated = bool(old and old.baseline_context is not None)
         old_receipt = old._receipt() if old else None
@@ -789,9 +832,12 @@ class Manager:
             if t["path"] in cleaned:
                 original = cleaned[t["path"]]
             originals[t["path"]] = original
-            src = (old._backup_path(original) if old and t["path"] in old.release.by_path and original
-                   else self.path(t["path"]))
+            src = (restored_archives or {}).get(t["path"])
+            if src is None:
+                src = (old._backup_path(original) if old and t["path"] in old.release.by_path and original
+                       else self.path(t["path"]))
             if original is not None:
+                sources[t["path"]] = src
                 overlaps.extend(inspect_original(src, t))
                 migrated |= original != t["vanilla_sha256"]
             if t["kind"] == "loose":
@@ -809,12 +855,13 @@ class Manager:
                        "The package output does not match this installer writer. Existing KKS was not removed")
             outputs[t["path"]] = stage
         self.event("outputs_verified", tx)
-        return {"originals": originals, "outputs": outputs, "overlaps": overlaps, "migrated": migrated}
+        return {"originals": originals, "sources": sources, "outputs": outputs,
+                "overlaps": overlaps, "migrated": migrated}
 
     def _current(self, path):
         return hash_file(self.path(path)) if self.path(path).is_file() else None
 
-    def _capture_context(self, ref, prepared, old):
+    def _capture_context(self, ref, prepared):
         """Back up all originals and prove all outputs BEFORE restoring an old install."""
         engine = self._engine(ref)
         files = {}
@@ -822,8 +869,7 @@ class Manager:
             path = target["path"]
             original = prepared["originals"][path]
             if original is not None:
-                src = (old._backup_path(original) if old and path in old.release.by_path else self.path(path))
-                engine._backup(src, original)
+                engine._backup(prepared["sources"][path], original)
             after = target["after_sha256"]
             if target["kind"] == "archive":
                 stage = prepared["outputs"][path]
@@ -851,7 +897,7 @@ class Manager:
             p,
             "schema root installation_id transaction operation phase old new before baseline cleanup",
         )
-        integer(p["schema"], 2, 2)
+        integer(p["schema"], 2, 3)
         token(p["installation_id"])
         token(p["transaction"])
         demand(
@@ -902,19 +948,21 @@ class Manager:
                 fingerprint(old_descriptor) != fingerprint(descriptor),
                 "Reconciliation did not change game baseline",
             )
-            demand(
-                type(p["cleanup"]) is list and len(p["cleanup"]) == 3,
-                "Invalid cleanup plan",
-            )
+            strings = set(content_strings(descriptor))
+            archives = set(archive_members(descriptor.manifest["profile"])) - {LOCALIZATION}
+            demand(type(p["cleanup"]) is list and len(strings) <= len(p["cleanup"]) <= len(strings) + len(archives),
+                   "Invalid cleanup plan")
             seen = set()
+            historical = self._historical_data(p["old"]) if p["schema"] == 3 else None
             for e in p["cleanup"]:
                 fields(e, "path before after")
                 path = e["path"]
-                demand(
-                    path in content_strings(descriptor) and path not in seen,
-                    "Invalid cleanup target",
-                )
+                demand(path not in seen and (path in strings or (historical and path in archives)),
+                       "Invalid cleanup target")
                 seen.add(path)
+                if path in archives:
+                    self._retained_archive_backup(historical, descriptor.by_path[path], e)
+                    continue
                 allowed = (None, descriptor.by_path[path]["vanilla_sha256"])
                 demand(
                     e["after"] in allowed,
@@ -926,9 +974,11 @@ class Manager:
                         and e["before"] == old_descriptor.by_path[path]["after_sha256"],
                         "Cleanup does not own these old bytes",
                     )
+            demand(strings <= seen and bool(seen - strings) == (p["schema"] == 3),
+                   "Cleanup targets do not match the recovery plan schema")
         else:
             demand(
-                p["cleanup"] is None and p["phase"] != "cleanup_pending",
+                p["schema"] == 2 and p["cleanup"] is None and p["phase"] != "cleanup_pending",
                 "Unexpected cleanup operation",
             )
             if p["new"] and p["old"]:
@@ -1089,10 +1139,10 @@ class Manager:
             identity_check._identity()
             with game_guard(self.path("Fallout76.exe"), identity_engine.executable_hash()):
                 identity_check._identity(skip_exe=True)
-                cleanup = None
+                cleanup, restored_archives = None, {}
                 if reconcile:
-                    _, _, cleanup = self._reconcile_inputs(selected, active, skip_exe=True)
-                    migration = identity_engine.migration_info(ignore_loose=True)
+                    _, _, cleanup, restored_archives = self._reconcile_inputs(selected, active, skip_exe=True)
+                    migration = identity_engine.migration_info(ignore_loose=True, restored_archives=restored_archives)
                 elif old:
                     old._identity(skip_exe=True)
                     old._validate_current(old._receipt())
@@ -1100,7 +1150,11 @@ class Manager:
                     identity_engine._validate_current(None)
                     migration = identity_engine.migration_info()
                 if (not old or reconcile) and migration["overlaps"]:
-                    demand(accept_modifications == consent_token(self.root, selected, migration["originals"]),
+                    expected = consent_token(
+                        self.root, selected, migration["originals"],
+                        projected_archives=migration["projected_archives"],
+                    )
+                    demand(accept_modifications == expected,
                            "Existing modifications overlap KKS resources. Check the installation and confirm the exact baseline before continuing.")
                 free = shutil.disk_usage(self.root).free
                 total = sum(
@@ -1114,9 +1168,12 @@ class Manager:
                 tx = uuid.uuid4().hex
                 if operation != "restore":
                     selected.prepare_features(self.root)
-                    prepared = self._preflight_output(selected, None if reconcile else old, tx, cleanup)
+                    prepared = self._preflight_output(
+                        selected, None if reconcile else old, tx, cleanup, restored_archives,
+                    )
                     if not old or reconcile:
-                        demand({p: identity_engine.current(p) for p in selected.by_path} == migration["originals"],
+                        demand({p: identity_engine.current(p) for p in selected.by_path} == migration["originals"]
+                               and all(prepared["originals"][p] == h for p, h in migration["projected_archives"].items()),
                                "Files changed after migration confirmation")
                 if state["installation_id"] is None:
                     state["installation_id"] = uuid.uuid4().hex
@@ -1195,9 +1252,9 @@ class Manager:
                 if new is not None and selected.manifest["schema"] == 4:
                     new = dict(new, food=selected.food, junk=selected.junk)
                 if new is not None and prepared["migrated"]:
-                    self._capture_context(new, prepared, None if reconcile else old)
+                    self._capture_context(new, prepared)
                 plan = {
-                    "schema": 2,
+                    "schema": 3 if restored_archives else 2,
                     "root": str(self.root),
                     "installation_id": state["installation_id"],
                     "transaction": tx,
@@ -1302,7 +1359,7 @@ class Manager:
             self._publish(plan, self._after_state(plan, False), "recovered_new_vanilla")
             return {
                 "status": "recovered",
-                "message": "The new game baseline is verified and old KKS overrides are retired. Select the new package to install; historical backups were not restored.",
+                "message": "The new game baseline is verified and old KKS overrides are retired. Select the new package to install.",
             }
         if owner.journal_path.exists():
             owner._recover_locked()

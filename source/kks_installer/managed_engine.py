@@ -84,8 +84,8 @@ class ManagedEngine(Installer):
             self.release = BaselineRelease(release, data, self._backup_path)
             self.baseline_context = data
 
-    def migration_info(self, *, ignore_loose=False):
-        originals, overlaps = {}, []
+    def migration_info(self, *, ignore_loose=False, restored_archives=None):
+        originals, projected_archives, overlaps = {}, {}, []
         modified = False
         for target in self.certified.targets:
             path = target["path"]
@@ -95,9 +95,17 @@ class ManagedEngine(Installer):
             if ignore_loose and target["kind"] == "loose":
                 continue
             if current is not None:
-                overlaps.extend(inspect_original(self.target(path), target))
-                modified |= current != target["vanilla_sha256"]
-        return {"originals": originals, "overlaps": sorted(overlaps), "modified": modified}
+                source = (restored_archives or {}).get(path)
+                if source is None:
+                    source = self.target(path)
+                    original = current
+                else:
+                    original = hash_file(source)
+                    projected_archives[path] = original
+                overlaps.extend(inspect_original(source, target))
+                modified |= original != target["vanilla_sha256"]
+        return {"originals": originals, "projected_archives": projected_archives,
+                "overlaps": sorted(overlaps), "modified": modified}
 
     def _validate_current(self, receipt):
         if isinstance(self.release, LegacyDescriptor):
