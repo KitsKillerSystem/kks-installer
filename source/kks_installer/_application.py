@@ -33,5 +33,6 @@ FONT_LANGUAGES = {lang: lang if lang in ("ru", "ja", "ko", "zhhans", "zhhant") e
                   for lang in CONTENT_LANGUAGES}
 # Public verification keys only. Private signing keys never ship with the app.
 TRUSTED_KEYS = {
-    "kks-release-2026-10": "1ff7681dfa502f1478154b412b7f37a284cca141436022f6c76bd653f0685103"
+    "kks-release-2026-10": "1ff7681dfa502f1478154b412b7f37a284cca141436022f6c76bd653f0685103",
+    "kks-release-2026-12": "2c6b29b5c0ca460f1c7651d73b966a5f2d991a7d439c6c677457c7366d03b2ed",
 }
