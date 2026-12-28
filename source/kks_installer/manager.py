@@ -5,11 +5,10 @@ uses the profile-bound transaction engine. Downloads are never needed for
 restoration; signed descriptors and installation-specific backups are retained.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 import json
-import os
 import re
 import shutil
 import uuid
@@ -17,7 +16,8 @@ import uuid
 from ._application import APP_VERSION
 from .engine import demand, digest, durable_json, sync_directory, verified_copy
 from .ba2 import BA2, hash_file
-from .platforms import safe_path, operation_lock, game_guard, game_running, SafetyError, can_launch, launch_game
+from .platforms import check_game_path
+from .platforms import safe_path, operation_lock, game_guard, game_running, SafetyError, can_launch, launch_game, launch_identity
 from .packages import (
     SignedRelease,
     import_package,
@@ -40,6 +40,8 @@ from .perks import ON, PERK_PROFILES
 from .migration import inspect_original, consent_token
 from .i18n_baseline import MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 from .engine import is_digest
+from .storefront import Storefront, XBOX_EXE
+from .checked_writes import CheckedWrites
 
 STATE = ".kks-manager"
 
@@ -121,7 +123,7 @@ def fingerprint(release):
 
 
 class Manager:
-    def __init__(self, game, log=None, *, keys=None, legacy=None, event=None):
+    def __init__(self, game, log=None, *, keys=None, legacy=None, event=None, compatibility=False):
         candidate = Path(game).absolute()
         for parent in (candidate, *candidate.parents):
             if parent.exists():
@@ -134,9 +136,9 @@ class Manager:
         self.root = candidate.resolve()
         demand(
             self.root.is_dir()
-            and self.path("Fallout76.exe").is_file()
+            and (self.path("Fallout76.exe").is_file() or self.path(XBOX_EXE).is_file())
             and self.path("Data", regular=False).is_dir(),
-            "Choose the Fallout 76 folder containing Fallout76.exe and Data",
+            "Choose the Fallout 76 Steam or Xbox PC Content folder",
         )
         self.log = log or (lambda text: None)
         self.keys = keys
@@ -144,6 +146,15 @@ class Manager:
         self.event = event or (lambda *args: None)
         self.state = self.path(STATE, regular=False)
         demand(not self.state.exists() or self.state.is_dir(), "Invalid KKS state folder")
+        pending_build = self.saved("operation-build.json").exists()
+        demand(not (self.path("Fallout76.exe").is_file() and self.path(XBOX_EXE).is_file()),
+               "The selected folder contains both storefront executables")
+        self.storefront = Storefront(self.root, compatibility=compatibility) if (
+            compatibility or pending_build or self.path(XBOX_EXE).is_file()
+        ) else None
+        self.writer = CheckedWrites(self.root, self.state, self.storefront.check_active, self.event) if (
+            self.storefront is not None
+        ) else None
 
     def path(self, relative, regular=True):
         return safe_path(self.root, relative, regular=regular)
@@ -309,7 +320,40 @@ class Manager:
         state_name = (
             LEGACY_STATE if ref["kind"] == "legacy" else STATE + "/installs/" + ref["state"]
         )
-        return ManagedEngine(self.root, release, self.log, state_name=state_name, event=self.event)
+        return self._managed(release, state_name)
+
+    def _managed(self, release, state_name=STATE + "/preflight"):
+        return ManagedEngine(
+            self.root, release, self.log, state_name=state_name, event=self.event,
+            storefront=self.storefront, writer=self.writer,
+        )
+
+    @contextmanager
+    def _guard(self, engine, *, recovering=False):
+        if self.storefront is None:
+            with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
+                yield
+            return
+        record = self.saved("operation-build.json")
+        pending = self.saved("pending.json").exists() or self.writer.pending.exists() or engine.journal_path.exists()
+        demand(recovering or not pending, "Recover the interrupted protected operation first")
+        demand(not pending or record.exists(), "The pending operation needs its recorded build identity")
+        expected = strict_json(bounded_file(record, 4096)) if pending else None
+        demand(not pending or isinstance(expected, dict), "The pending operation needs its recorded build identity")
+        with ExitStack() as stack:
+            # An interrupted operation can resume only on its exact pinned build.
+            # A build record alone never opts a new operation into compatibility.
+            if recovering and pending:
+                stack.callback(setattr, self.storefront, "compatibility", self.storefront.compatibility)
+                self.storefront.compatibility = True
+            observed = stack.enter_context(self.storefront.guard(engine.certified, expected))
+            if expected is None:
+                durable_json(record, observed)
+            try:
+                yield
+            finally:
+                if not (self.saved("pending.json").exists() or self.writer.pending.exists() or engine.journal_path.exists()):
+                    record.unlink(missing_ok=True)
 
     def _locks(self):
         stack = ExitStack()
@@ -332,7 +376,7 @@ class Manager:
     def _historical(self, retired=()):
         legacy_ref = None
         for p in self.root.iterdir():
-            if not p.name.startswith(".kks-") or p.name == STATE:
+            if not p.name.casefold().startswith(".kks-") or p.name == STATE:
                 continue
             checked = self.path(p.name, regular=False)
             demand(checked.is_dir(), "Unexpected KKS state object: " + p.name)
@@ -505,7 +549,7 @@ class Manager:
         historical = old.certified.by_path.get(path)
         demand(
             isinstance(old.certified, SignedRelease) and historical is not None
-            and historical["kind"] == target["kind"] == "archive" and path != LOCALIZATION
+            and historical["kind"] == target["kind"] == "archive"
             and historical["vanilla_sha256"] == target["vanilla_sha256"],
             "The game update left an archive from a different build in place: " + path,
         )
@@ -516,6 +560,12 @@ class Manager:
             "Retained archive does not match the previous installation receipt: " + path,
         )
         source = old._backup_path(entry["after"])
+        if path == LOCALIZATION:
+            demand(
+                entry["after"] == target["vanilla_sha256"]
+                and historical["vanilla_size"] == target["vanilla_size"] == source.stat().st_size,
+                "The saved Localization archive must match the certified game build",
+            )
         inspect_original(source, target)
         return source
 
@@ -525,10 +575,24 @@ class Manager:
             fingerprint(old.release) != fingerprint(package),
             "Reconciliation requires a different certified game baseline",
         )
-        new = ManagedEngine(self.root, package, self.log, state_name=STATE + "/preflight")
-        new._identity(skip_exe=skip_exe)
+        new = self._managed(package)
         cleanup, restored_archives = [], {}
+        retained_localization = None
+        previous = old.release.by_path.get(LOCALIZATION)
+        target = package.by_path.get(LOCALIZATION)
+        if (previous and target and previous["after_sha256"] != target["vanilla_sha256"]
+                and new.current(LOCALIZATION) == previous["after_sha256"]):
+            entry = {
+                "path": LOCALIZATION, "before": previous["after_sha256"],
+                "after": old._receipt()["files"][LOCALIZATION]["before"],
+            }
+            restored_archives[LOCALIZATION] = self._retained_archive_backup(old, target, entry)
+            retained_localization = (entry["before"], previous["after_size"])
+            cleanup.append(entry)
+        new._identity(skip_exe=skip_exe, retained_localization=retained_localization)
         for path in archive_members(package.manifest["profile"]):
+            if path in restored_archives:
+                continue
             target = package.by_path[path]
             current = new.current(path)
             demand(current is not None, "Required archive is missing: " + path)
@@ -569,9 +633,13 @@ class Manager:
         package = self._release(plan["new"])
         old = self._historical_data(plan["old"])
         engine = self._engine(plan["new"])
-        engine._identity(skip_exe=skip_exe)
         archives = archive_members(package.manifest["profile"])
         retained = {entry["path"]: entry for entry in plan["cleanup"] if entry["path"] in archives}
+        backups = {path: self._retained_archive_backup(old, package.by_path[path], entry)
+                   for path, entry in retained.items()}
+        previous = old.release.by_path[LOCALIZATION] if LOCALIZATION in retained else None
+        retained_localization = (previous["after_sha256"], previous["after_size"]) if previous else None
+        engine._identity(skip_exe=skip_exe, retained_localization=retained_localization)
 
         def verify_archives():
             for path in archives:
@@ -581,8 +649,6 @@ class Manager:
                 demand(engine.current(path) in allowed, "Archive changed during reconciliation: " + path)
 
         verify_archives()
-        backups = {path: self._retained_archive_backup(old, package.by_path[path], entry)
-                   for path, entry in retained.items()}
         for entry in plan["cleanup"]:
             demand(
                 engine.current(entry["path"]) in (entry["before"], entry["after"]),
@@ -599,23 +665,21 @@ class Manager:
         for index, entry in enumerate(plan["cleanup"]):
             if entry["before"] == entry["after"] or engine.current(entry["path"]) == entry["after"]:
                 continue
-            engine._identity(skip_exe=True)
+            engine._identity(skip_exe=True, retained_localization=retained_localization)
             verify_archives()
             path = self.path(entry["path"])
             if entry["path"] in backups:
                 stage = self.saved(f"preflight/{plan['transaction']}/{index}-{uuid.uuid4().hex}.ba2")
                 verified_copy(backups[entry["path"]], stage, entry["after"])
-                engine._identity(skip_exe=True)
+                engine._identity(skip_exe=True, retained_localization=retained_localization)
                 verify_archives()
                 demand(hash_file(path) == entry["before"], "Retained archive changed during cleanup")
-                os.replace(stage, path)
-                sync_directory(path.parent)
+                engine._mutate(path, entry["before"], entry["after"], stage)
                 demand(hash_file(path) == entry["after"], "Retained archive restoration failed verification")
                 self.event("retained_archive_restored", {"index": index, "path": entry["path"]})
             else:
                 demand(hash_file(path) == entry["before"], "String override changed during cleanup")
-                path.unlink()
-                sync_directory(path.parent)
+                engine._mutate(path, entry["before"], None)
                 self.event("override_retired", {"index": index, "path": entry["path"]})
         self._verify_vanilla(plan, engine)
 
@@ -657,6 +721,8 @@ class Manager:
             "application_version": APP_VERSION,
             "game": str(self.root),
             "game_running": game_running(),
+            "storefront": self.storefront.name if self.storefront else "steam",
+            "compatibility_mode": bool(self.storefront and self.storefront.compatibility),
         }
         if self.saved("pending.json").exists():
             plan = self._plan()
@@ -767,9 +833,7 @@ class Manager:
                         message="This complete package can be installed directly; intermediate updates are not required.",
                     )
             else:
-                selected_engine = ManagedEngine(
-                    self.root, selected, self.log, state_name=STATE + "/preflight"
-                )
+                selected_engine = self._managed(selected)
                 selected_engine._identity()
                 selected_engine._validate_current(None)
                 migration = selected_engine.migration_info()
@@ -779,7 +843,11 @@ class Manager:
                 self._sequence(selected, state)
                 result.update(
                     status="ready",
-                    message="The selected package matches this game and is ready to install.",
+                    message=(
+                        "Compatibility Mode verified the selected signed package and required game files."
+                        if self.storefront and self.storefront.compatibility else
+                        "The selected package matches this game and is ready to install."
+                    ),
                 )
             result.update(
                 selected_content=selected.name,
@@ -804,7 +872,9 @@ class Manager:
         result["installed_play_available"] = (
             result.get("installed_verified", False)
             and (selected is None or selected.manifest_digest == result.get("installed_manifest"))
-            and not result["game_running"] and can_launch(self.root)
+            and not result["game_running"]
+            and not self.saved("checked-move/pending.json").exists()
+            and can_launch(self.root)
         )
         result["play_available"] = (
             result["status"] == "installed" and result["installed_play_available"]
@@ -814,10 +884,16 @@ class Manager:
     def play(self):
         with self._locks():
             demand(not game_running(), "Fallout 76 is already running")
+            target = launch_identity(self.root)
             result = self.inspect()
             demand(result.get("play_available"), "Check and finish installation or recovery before launching Fallout 76")
-            launch_game(self.root)
-        return {"status": "launched", "message": "Fallout 76 launch requested through Steam."}
+            platform = result["storefront"]
+            demand(target and target[0] == platform,
+                   "The selected installation changed. Check the game folder before launching.")
+            launch_game(self.root, expected_storefront=platform, expected_build=target[1])
+        message = ("Fallout 76 launch requested through Xbox PC." if platform == "xbox-pc"
+                   else "Fallout 76 launch requested through Steam.")
+        return {"status": "launched", "storefront": platform, "message": message}
 
     def _preflight_output(self, package, old, tx, cleanup=None, restored_archives=None):
         package.verify_payloads()
@@ -949,7 +1025,7 @@ class Manager:
                 "Reconciliation did not change game baseline",
             )
             strings = set(content_strings(descriptor))
-            archives = set(archive_members(descriptor.manifest["profile"])) - {LOCALIZATION}
+            archives = set(archive_members(descriptor.manifest["profile"]))
             demand(type(p["cleanup"]) is list and len(strings) <= len(p["cleanup"]) <= len(strings) + len(archives),
                    "Invalid cleanup plan")
             seen = set()
@@ -1068,6 +1144,8 @@ class Manager:
         return state
 
     def _publish(self, plan, state, outcome):
+        if self.storefront is not None:
+            self.storefront.check_active()
         self.event("before_state_publish", plan)
         durable_json(self.saved("installation.json"), state)
         self.event("after_state_publish", plan)
@@ -1089,6 +1167,10 @@ class Manager:
             selected = self.package(
                 selected.manifest_digest if isinstance(selected, SignedRelease) else selected
             ).with_features(naming=naming, perks=perks, food=food, junk=junk)
+            # Finish this check before restoring an existing profile or
+            # writing the outer transaction, including a language change.
+            for target in selected.targets:
+                check_game_path(self.root / target["path"])
         with self._locks():
             demand(
                 not self.saved("pending.json").exists(),
@@ -1127,18 +1209,20 @@ class Manager:
                         fingerprint(old.release) == fingerprint(selected),
                         "Different game baseline: old archives will not be restored onto updated game files",
                     )
-                identity_engine = ManagedEngine(
-                    self.root, selected, self.log, state_name=STATE + "/preflight"
-                )
+                identity_engine = self._managed(selected)
             else:
                 identity_engine = old
             # On the same certified baseline, the current owner authenticates
             # its patched Localization archive. Incoming content may have a
             # different after-hash; it is checked normally after old restoration.
             identity_check = old if old and not reconcile else identity_engine
-            identity_check._identity()
-            with game_guard(self.path("Fallout76.exe"), identity_engine.executable_hash()):
-                identity_check._identity(skip_exe=True)
+            if reconcile:
+                self._reconcile_inputs(selected, active)
+            else:
+                identity_check._identity()
+            with self._guard(identity_engine):
+                if not reconcile:
+                    identity_check._identity(skip_exe=True)
                 cleanup, restored_archives = None, {}
                 if reconcile:
                     _, _, cleanup, restored_archives = self._reconcile_inputs(selected, active, skip_exe=True)
@@ -1350,11 +1434,12 @@ class Manager:
             new if plan["phase"] == "install_pending" or plan["operation"] == "reconcile" else old
         )
         demand(owner is not None, "Recovery has no owning phase")
-        owner._identity(skip_exe=skip_exe)
         if plan["operation"] == "reconcile" and plan["phase"] in (
             "cleanup_pending",
             "vanilla_committed",
         ):
+            if self.writer is not None:
+                self.writer.recover(plan["cleanup"] if plan["phase"] == "cleanup_pending" else ())
             self._cleanup(plan, skip_exe=skip_exe)
             self._publish(plan, self._after_state(plan, False), "recovered_new_vanilla")
             return {
@@ -1364,6 +1449,9 @@ class Manager:
         if owner.journal_path.exists():
             owner._recover_locked()
             self.event("phase_recovered", plan)
+        elif self.writer is not None:
+            self.writer.recover(())
+        owner._identity(skip_exe=skip_exe)
         receipt = owner._receipt()
         if plan["operation"] == "repair" and receipt and receipt["status"] == "installed":
             owner._validate_current(receipt)
@@ -1412,22 +1500,32 @@ class Manager:
                     else plan["old"]
                 )
                 engine = self._engine(ref)
-                engine._identity()
-                with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
+                cleanup_pending = plan["operation"] == "reconcile" and plan["phase"] in (
+                    "cleanup_pending", "vanilla_committed",
+                )
+                if cleanup_pending and self.storefront is None:
+                    executable = self.path("Fallout76.exe")
+                    demand(executable.is_file() and hash_file(executable) == engine.executable_hash(),
+                           "Unsupported or changed game build: Fallout76.exe")
+                elif self.storefront is None:
+                    engine._identity()
+                with self._guard(engine, recovering=True):
                     return self._recover_locked(skip_exe=True)
             state = self._read_state()
             ref = self._owners(state)
             if ref:
                 engine = self._engine(ref)
                 if engine.journal_path.exists():
-                    engine._identity()
-                    with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
-                        engine._identity(skip_exe=True)
+                    if self.storefront is None:
+                        engine._identity()
+                    with self._guard(engine, recovering=True):
                         engine._recover_locked()
                     return {
                         "status": "recovered",
                         "message": "The interrupted managed operation was recovered.",
                     }
+            demand(self.writer is None or not self.writer.pending.exists(),
+                   "The protected move has no matching recovery journal")
             return {
                 "status": "no_recovery_needed",
                 "message": "There is no pending recovery.",

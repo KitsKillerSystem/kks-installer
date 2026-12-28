@@ -42,10 +42,17 @@ def sync_directory(path):
             os.close(fd)
 
 
+def _temporary_sibling(path):
+    # The final backup name already contains the full digest. Repeating it in
+    # the temporary name used to exhaust MAX_PATH during rollback. Retain the
+    # same directory, exclusive creation and atomic publication.
+    return path.with_name(uuid.uuid4().hex + ".tmp")
+
+
 def durable_bytes(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    temporary = _temporary_sibling(path)
     with temporary.open("xb") as f:
         f.write(data)
         f.flush()
@@ -208,7 +215,7 @@ class Installer:
             )
             return path
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+        temporary = _temporary_sibling(path)
         verified_copy(source, temporary, expected)
         os.replace(temporary, path)
         sync_directory(path.parent)
@@ -325,8 +332,10 @@ class Installer:
     def _recover_locked(self):
         if not self.journal_path.exists():
             return False
-        self._identity(skip_exe=True)
         j = self._read_journal()
+        if self.writer is not None:
+            self.writer.recover(j["entries"], allow_reverse=True)
+        self._identity(skip_exe=True)
         # Preflight every file first: no partial rollback when an outside writer changed a target.
         for e in j["entries"]:
             demand(
@@ -341,16 +350,12 @@ class Installer:
             if current == e["before"]:
                 continue
             demand(current == e["after"], "Target changed during recovery")
-            if e["before"] is None:
-                path.unlink()
-                sync_directory(path.parent)
-            else:
+            temp = None
+            if e["before"] is not None:
                 src = self._backup_path(e["before"])
                 temp = self.state_path("recovery/" + uuid.uuid4().hex + ".tmp")
                 verified_copy(src, temp, e["before"])
-                demand(file_hash(path) == e["after"], "Target changed during recovery")
-                os.replace(temp, path)
-                sync_directory(path.parent)
+            self._mutate(path, e["after"], e["before"], temp)
             demand(file_hash(path) == e["before"], "Recovery verification failed")
         if j.get("receipt_before") is None:
             if self.receipt_path.exists():
@@ -475,14 +480,11 @@ class Installer:
                 demand(file_hash(path) == e["before"], "A target changed during installation")
                 if e["before"] == e["after"]:
                     continue
-                if e["after"] is None:
-                    path.unlink()
-                else:
+                if e["after"] is not None:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     # Re-evaluate the path after creating missing directories.
                     path = self.target(e["path"])
-                    os.replace(staged[e["path"]], path)
-                sync_directory(path.parent)
+                self._mutate(path, e["before"], e["after"], staged.get(e["path"]))
                 self._after_replace(i, e)  # test seam, not exposed by the executable
             self.log("Reopening and validating installed files…")
             self._identity(skip_exe=True)
@@ -535,6 +537,19 @@ class Installer:
 
     def _after_replace(self, index, entry):
         pass
+
+    writer = None
+
+    def _mutate(self, path, before, after, staged=None):
+        if self.writer is not None:
+            self.writer.write(path, before, after, staged)
+        else:
+            demand(file_hash(path) == before, "Target changed immediately before replacement")
+            if after is None:
+                path.unlink()
+            else:
+                os.replace(staged, path)
+        sync_directory(path.parent)
 
     def _checkpoint(self, name):
         pass

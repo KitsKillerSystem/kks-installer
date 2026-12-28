@@ -49,7 +49,7 @@ class LegacyDescriptor:
 
 
 class ManagedEngine(Installer):
-    def __init__(self, game, release, log=None, *, state_name, event=None):
+    def __init__(self, game, release, log=None, *, state_name, event=None, storefront=None, writer=None):
         profile = getattr(release, "manifest", {}).get("profile", PROFILE)
         catalog = archive_members(profile)
         self.strings = profile_strings(profile)
@@ -74,6 +74,8 @@ class ManagedEngine(Installer):
             )
         self.event = event or (lambda *args: None)
         super().__init__(game, release, log, state_name=state_name)
+        self.storefront = storefront
+        self.writer = writer
         self.certified = release
         context = self.state_path("baseline-context.json")
         self.baseline_context = None
@@ -102,6 +104,9 @@ class ManagedEngine(Installer):
                 else:
                     original = hash_file(source)
                     projected_archives[path] = original
+                if self.storefront and self.storefront.compatibility and target["kind"] == "archive":
+                    demand(original == target["vanilla_sha256"],
+                           "Compatibility Mode needs the signed original archive: " + path)
                 overlaps.extend(inspect_original(source, target))
                 modified |= original != target["vanilla_sha256"]
         return {"originals": originals, "projected_archives": projected_archives,
@@ -138,10 +143,19 @@ class ManagedEngine(Installer):
                            current == target["after_sha256"] else "absent" if current is None else "baseline"})
         return result
 
-    def _identity(self, *, skip_exe=False):
+    def _identity(self, *, skip_exe=False, retained_localization=None):
         self.log("Verifying the supported game build…")
+        pin = None
+        if self.storefront is not None:
+            if self.storefront.active is not None:
+                self.storefront.check_active()
+                pin = self.storefront.active
+            else:
+                pin = self.storefront.pin(self.certified)
         for item in self.release.data["identity"]:
-            if skip_exe and item["path"] == "Fallout76.exe":
+            if (skip_exe or pin) and item["path"] == "Fallout76.exe":
+                continue
+            if pin and item["path"] == "Data/SeventySix.esm":
                 continue
             path = self.target(item["path"])
             permitted = {item["sha256"]: item.get("size")}
@@ -151,6 +165,9 @@ class ManagedEngine(Installer):
             if item["path"] == LOCALIZATION and LOCALIZATION in self.release.by_path:
                 target = self.release.by_path[LOCALIZATION]
                 permitted[target["after_sha256"]] = target["after_size"]
+                if retained_localization is not None:
+                    previous_hash, previous_size = retained_localization
+                    permitted[previous_hash] = previous_size
             current = hash_file(path) if path.is_file() else None
             demand(
                 current in permitted,

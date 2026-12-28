@@ -1,26 +1,18 @@
-# KKS — Kit's Killer System
+# KKSInstaller
 
-KKS adds custom glyphs, clearer item information, useful sorting and redesigned perk-card descriptions to Fallout 76.
+KKSInstaller manages signed Kit’s Killer System content packages for Fallout 76 on Windows. It supports Steam and Xbox PC installations. Download the installer and the [content ZIP for your game language](https://www.nexusmods.com/fallout76/mods/4301) separately.
 
-## Installer 1.8.0
+## Offline agreement
 
-Adds Brazilian Portuguese content support and Português (Brasil) UI. English, Russian, German and French remain supported. [Download Installer 1.8.0](https://github.com/KitsKillerSystem/kks-installer/releases/tag/v1.8.0). Previous releases remain unchanged.
+Before running KKSInstaller, open [MICROSOFT-RUNTIME-TERMS.txt](MICROSOFT-RUNTIME-TERMS.txt) beside the executable. Inside the installer, choose **Full terms and conditions** to read the same clauses, then **Back to summary** to return. Neither choice accepts the agreement. **I agree** applies to the full terms. Revision MS-4 replaces MS-3, MS-2 and MS-1. The installer asks again when the agreement changes. Decline or close to cancel the action. Check, Restore Baseline and recovery remain available. Changing content or interface language alone does not require renewed agreement.
 
-**Content downloads belong on [Nexus Mods](https://www.nexusmods.com/fallout76/mods/4301).** GitHub distributes the installer and its public source/review evidence. The installer does not download content. Portuguese content 1.2.0 requires Installer 1.8.0 or later; the first Portuguese edition has not received native-speaker review or in-game testing.
+For command-line review run `KKSInstaller.exe --terms --report terms.json`. The report includes summaries in `terms` and the complete numbered clauses in `full_terms` for all five interface languages. To agree, add `--accept-terms SHA256` to an install or repair command using the exact sha256 value from the reviewed file. Agreement is recorded before the operation and persists even if installation fails. Use a separate report path for results. Package verification and detection are available without agreement.
 
-Close Fallout 76, extract the installer ZIP and run `KKSInstaller.exe`. Select the game folder, choose/drop the unopened signed content ZIP, choose options and Install. Selection verifies the package; it does not install. Manual/source archives are not installer inputs. Set the game's Steam language to match the content. Restore Baseline before switching content languages; the installer UI language does not translate content.
+## Installation
 
-| Equipment naming | Perk descriptions | Result |
-|---|---|---|
-| KKS | KKS | Full KKS; defaults |
-| Native | KKS | Native equipment with KKS cards |
-| KKS | Native | KKS equipment with native perk descriptions |
-| Native | Native | Both native treatments; other KKS features remain |
+1. Close the game and any other installation managers. Keep the game client from updating during installation.
+2. Select the correct game directory and check it. Drop the complete signed ZIP on the window or use Choose package.
+3. Review the detected build and any changes to existing files. Use Compatibility Mode only after reading the warning. It cannot cover every game update.
+4. Install and keep the recovery folder with that game. To undo changes, select the same installation and use Restore Baseline. If you encounter a path warning, preserve existing backups and seek help before moving anything.
 
-Options require a supporting verified package. Reinstall to change them; Repair preserves them. Restore Baseline returns the verified pre-KKS state, including supported prior modifications. Keep `.kks-manager` and KKS backups. Overlapping changes require confirmation; incompatible archives and unknown later edits remain blocked. Current content baseline: Steam build 25636769. Python and xTranslator are not required by installer users.
-
-## Release evidence
-
-The exact 1.8.0 EXE records **8/71 detections** on October 13, 2026, plus four unsupported engines. Remaining warnings are unresolved and accepted for this release; no false-positive determination or security certification. [Detailed review](review/installer-1.8.0/SECURITY_REVIEW.md) · [Exact scan](https://www.virustotal.com/gui/file/b5950ae64451436dc65c3a6934a01ba493b272280896c863d25c3ac5f2599e98/detection) · [Release notes](RELEASE_NOTES.md).
-
-217 regressions and 16 exact-EXE checks pass. [Build and comparison evidence](review/installer-1.8.0/README.md). Build source `fca6a862ae138ac8953fa30fb1f69adf77718a33`; EXE SHA-256 `b5950ae64451436dc65c3a6934a01ba493b272280896c863d25c3ac5f2599e98`. The EXE is not Authenticode-signed; content has separate publisher signatures. No game archives, backups, signing keys or private authoring material belong in this repository.
+See [privacy and recovery](PRIVACY.md), [code signing policy](CODE_SIGNING.md), [build and test instructions](BUILD.md), [license scope](LICENSE-SCOPE.md) and [dependency notices](THIRD-PARTY-NOTICES.md).

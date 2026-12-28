@@ -32,6 +32,7 @@ def installed(configuration=DEFAULT, manifest="installed", **overrides):
 @unittest.skipUnless(os.name == "nt", "Windows installer UI")
 class StagedApplyTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("kks_installer.ui.terms.accepted", return_value=True))
         self.manager_factory = self.enterContext(patch("kks_installer.ui.Manager"))
         self.manager = self.manager_factory.return_value
         self.thread = self.enterContext(patch("kks_installer.ui.threading.Thread"))

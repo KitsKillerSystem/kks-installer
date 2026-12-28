@@ -1,6 +1,6 @@
 """Application policy. Content packages cannot expand these capabilities."""
 
-APP_VERSION = "1.10.1"
+APP_VERSION = "1.11.0"
 BUILD_LABEL = "Candidate"
 INSTALLER_API = 1
 PROFILE = "fo76-steam-en-fonts-strings-v1"

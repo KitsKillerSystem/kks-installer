@@ -120,10 +120,10 @@ PTBR = {
     "Launching Fallout 76 through Steam…": "Iniciando Fallout 76 pelo Steam…",
     "Fallout 76 launch requested through Steam.": "Inicialização do Fallout 76 solicitada pelo Steam.",
     "Content language: English.": "Idioma do conteúdo: inglês.",
-    "Content language: German. Set Fallout 76 to Deutsch in Steam.": "Conteúdo em alemão. Selecione Deutsch no Steam para Fallout 76.",
-    "Content language: Russian. Set Fallout 76 to Русский in Steam.": "Conteúdo em russo. Selecione Русский no Steam para Fallout 76.",
-    "Content language: French. Set Fallout 76 to Français in Steam.": "Conteúdo em francês. Selecione Français no Steam para Fallout 76.",
-    "Content language: Brazilian Portuguese. Set Fallout 76 to Português (Brasil) in Steam.": "Conteúdo em português brasileiro. Selecione Português (Brasil) no Steam para Fallout 76.",
+    "Content language: German. Set Fallout 76 to Deutsch.": "Conteúdo em alemão. Selecione Deutsch para Fallout 76.",
+    "Content language: Russian. Set Fallout 76 to Русский.": "Conteúdo em russo. Selecione Русский para Fallout 76.",
+    "Content language: French. Set Fallout 76 to Français.": "Conteúdo em francês. Selecione Français para Fallout 76.",
+    "Content language: Brazilian Portuguese. Set Fallout 76 to Português (Brasil).": "Conteúdo em português brasileiro. Selecione Português (Brasil) para Fallout 76.",
 }
 
 PTBR_PREFIXES = {

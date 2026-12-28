@@ -16,8 +16,8 @@ FR = {
     "Known files were reset or removed. Repair can restore KKS.": "Des fichiers ont été réinitialisés ou "
     "supprimés. « Réparer » peut rétablir KKS.",
     "This installation is compatible and ready.": "Cette installation est compatible et prête.",
-    "Content language: German. Set Fallout 76 to Deutsch in Steam.": "Langue du contenu : allemand. Choisissez "
-    "Deutsch pour Fallout 76 dans Steam.",
+    "Content language: German. Set Fallout 76 to Deutsch.": "Langue du contenu : allemand. Choisissez "
+    "Deutsch pour Fallout 76.",
     "Content language: English.": "Langue du contenu : anglais.",
     "CONTENT\nINSTALLER": "INSTALLATEUR\nDE CONTENU",
     "A BETTER-ORDERED WASTELAND.": "DE L’ORDRE DANS LES TERRES DÉSOLÉES.",
@@ -238,10 +238,10 @@ FR = {
     "Steam avant "
     "d’installer le "
     "contenu Deutsch.",
-    "Content language: Russian. Set Fallout 76 to Русский in Steam.": "Langue du contenu : russe. Choisissez "
-    "Русский pour Fallout 76 dans Steam.",
-    "Content language: French. Set Fallout 76 to Français in Steam.": "Langue du contenu : français. Choisissez "
-    "Français pour Fallout 76 dans Steam.",
+    "Content language: Russian. Set Fallout 76 to Русский.": "Langue du contenu : russe. Choisissez "
+    "Русский pour Fallout 76.",
+    "Content language: French. Set Fallout 76 to Français.": "Langue du contenu : français. Choisissez "
+    "Français pour Fallout 76.",
     "Russian and French packages require Installer 1.3.1 or newer": "Les paquets russes et français nécessitent "
     "Installer 1.3.1 ou une version ultérieure",
 }
@@ -262,8 +262,8 @@ RU = {
     "Known files were reset or removed. Repair can restore KKS.": "Некоторые файлы сброшены или удалены. "
     "Нажмите «Исправить», чтобы восстановить KKS.",
     "This installation is compatible and ready.": "Установка совместима и готова.",
-    "Content language: German. Set Fallout 76 to Deutsch in Steam.": "Язык мода: немецкий. Выберите Deutsch для "
-    "Fallout 76 в Steam.",
+    "Content language: German. Set Fallout 76 to Deutsch.": "Язык мода: немецкий. Выберите Deutsch для "
+    "Fallout 76.",
     "Content language: English.": "Язык мода: английский.",
     "CONTENT\nINSTALLER": "УСТАНОВЩИК\nКОНТЕНТА",
     "A BETTER-ORDERED WASTELAND.": "ПОРЯДОК В ПУСТОШИ.",
@@ -454,10 +454,10 @@ RU = {
     "Steam перед "
     "установкой пакета "
     "Deutsch.",
-    "Content language: Russian. Set Fallout 76 to Русский in Steam.": "Язык мода: русский. Выберите Русский для "
-    "Fallout 76 в Steam.",
-    "Content language: French. Set Fallout 76 to Français in Steam.": "Язык мода: французский. Выберите "
-    "Français для Fallout 76 в Steam.",
+    "Content language: Russian. Set Fallout 76 to Русский.": "Язык мода: русский. Выберите Русский для "
+    "Fallout 76.",
+    "Content language: French. Set Fallout 76 to Français.": "Язык мода: французский. Выберите "
+    "Français для Fallout 76.",
     "Russian and French packages require Installer 1.3.1 or newer": "Для русских и французских пакетов "
     "требуется Installer 1.3.1 или новее",
 }
