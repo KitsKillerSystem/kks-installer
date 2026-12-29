@@ -1,0 +1,74 @@
+name: Verify the unsigned Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: 'Full 40-character commit ID reviewed on main'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kks-installer-verification
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build and test KKSInstaller
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check the reviewed revision before checkout
+        env:
+          REVIEWED_COMMIT: ${{ inputs.revision }}
+          IS_PROTECTED: ${{ github.ref_protected }}
+          ORIGINAL_ACTOR: ${{ github.actor }}
+          CURRENT_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+              $env:GITHUB_REPOSITORY -ine 'KitsKillerSystem/kks-installer' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:IS_PROTECTED -ine 'true' -or
+              $env:ORIGINAL_ACTOR -ine 'KitsKillerSystem' -or
+              $env:CURRENT_ACTOR -ine 'KitsKillerSystem' -or
+              $env:REVIEWED_COMMIT -cnotmatch '\A[0-9a-f]{40}\z' -or
+              $env:GITHUB_SHA -cne $env:REVIEWED_COMMIT) {
+            throw 'Start this workflow as the maintainer from protected main using its reviewed commit ID.'
+          }
+
+      - name: Check out the immutable revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up standard Windows Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+
+      - name: Fetch the exact Visual Studio release redistributables
+        run: |
+          $url = 'https://download.visualstudio.microsoft.com/download/pr/aad09a18-fd5d-45d3-91e5-9fc87e932d9f/40d09d7e3ee369b84c7fb47cb76e773c54f2614e24d72fbcbf38a3821f67f86b/Microsoft.VC.14.52.CRT.Redist.X64.base.vsix'
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $env:RUNNER_TEMP 'kks-crt.vsix') -MaximumRedirection 0 -TimeoutSec 90
+
+      - name: Test, build and check the unsigned executable
+        run: |
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $build = @{
+            Python = $python
+            ExpectedCommit = $env:GITHUB_SHA
+            WorkRoot = Join-Path $env:RUNNER_TEMP 'kks'
+            RuntimeArchive = Join-Path $env:RUNNER_TEMP 'kks-crt.vsix'
+          }
+          & ./.github/scripts/build-windows.ps1 @build
+          Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'kks/summary.md') -Raw |
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8

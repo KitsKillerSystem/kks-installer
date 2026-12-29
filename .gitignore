@@ -1,0 +1,13 @@
+# Local development products and personal settings
+__pycache__/
+*.py[cod]
+.venv/
+source/build/
+app/
+*.spec
+check-result.json
+.kks-*/
+.env
+*.pfx
+*.p12
+*.key

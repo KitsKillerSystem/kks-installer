@@ -1,3 +1,5 @@
+.github/scripts/build-windows.ps1
+.github/workflows/installer.yml
 source/BUILD.md
 source/build.ps1
 source/build_content.py
