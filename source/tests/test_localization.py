@@ -195,6 +195,98 @@ class LocalizationTests(unittest.TestCase):
         manager.run("restore")
         self.assertEqual(self.fx.snapshot(), expected)
 
+    def retained_localization_successor(self, fx):
+        from test_reconciliation import steam_update
+
+        localization = fx.game / LOCALIZATION
+        retained = localization.read_bytes()
+        steam_update(fx)
+        localization.write_bytes(retained)
+        return fx.build(
+            6, translation_localization=True,
+            mutate=lambda m: m["game"].update(baseline_id="updated-baseline"),
+        )[0]
+
+    def test_updated_game_reconciles_retained_localization_with_distinct_output(self):
+        manager = self.fx.manager()
+        old = manager.select(self.path)
+        manager.run("install", old)
+        successor = manager.select(self.retained_localization_successor(self.fx))
+        self.assertNotEqual(old.by_path[LOCALIZATION]["after_sha256"],
+                            successor.by_path[LOCALIZATION]["after_sha256"])
+        before = self.fx.snapshot()
+        self.assertEqual(manager.inspect(successor)["status"], "update_available")
+        self.assertEqual(self.fx.snapshot(), before)
+        manager.run("install", successor)
+        self.assertEqual(hash_file(self.fx.game / LOCALIZATION),
+                         successor.by_path[LOCALIZATION]["after_sha256"])
+        manager.run("restore")
+        self.assertEqual((self.fx.game / LOCALIZATION).read_bytes(), self.fx.raw_originals[LOCALIZATION])
+
+    def test_recovery_finishes_retained_localization_cleanup_after_interruption(self):
+        from kks_installer.packages import STRINGS
+
+        for phase in ("after_cleanup_pending", "retained_archive_restored", "override_retired"):
+            with self.subTest(phase=phase):
+                place = self.base / phase
+                place.mkdir()
+                fx = PackageFixture(place)
+                previous = fx.build(3, translation_localization=True)[0]
+                manager = fx.manager()
+                manager.run("install", manager.select(previous))
+                selected = manager.select(self.retained_localization_successor(fx))
+                before = fx.snapshot()
+
+                def stop(event, detail):
+                    if event == phase:
+                        raise SystemExit("simulated exit")
+
+                with self.assertRaises(SystemExit):
+                    fx.manager(event=stop).run("install", selected)
+                resumed = fx.manager()
+                self.assertEqual(resumed.recover()["status"], "recovered")
+                expected = {path: value for path, value in before.items() if path not in STRINGS}
+                expected[LOCALIZATION] = selected.by_path[LOCALIZATION]["vanilla_sha256"]
+                self.assertEqual(fx.snapshot(), expected)
+                resumed.run("install", selected)
+                resumed.run("restore")
+                self.assertEqual(fx.snapshot(), expected)
+
+    def test_retained_localization_requires_intact_backup(self):
+        manager = self.fx.manager()
+        manager.run("install", manager.select(self.path))
+        selected = manager.select(self.retained_localization_successor(self.fx))
+        historical = manager._engine(manager._owners(manager._read_state()))
+        original = historical._receipt()["files"][LOCALIZATION]["before"]
+        historical._backup_path(original).write_bytes(b"damaged captured baseline")
+        before = self.fx.snapshot()
+        with self.assertRaises(SafetyError):
+            manager.run("install", selected)
+        self.assertEqual(self.fx.snapshot(), before)
+
+
+    def test_retained_localization_refuses_inconsistent_native_size_before_writes(self):
+        from zipfile import ZipFile
+        import json
+
+        manager = self.fx.manager()
+        manager.run("install", manager.select(self.path))
+        path = self.retained_localization_successor(self.fx)
+        with ZipFile(path) as package:
+            manifest = json.loads(package.read("manifest.json"))
+            payloads = {entry["path"]: package.read(entry["path"]) for entry in manifest["files"]}
+        identity = next(entry for entry in manifest["game"]["identity"] if entry["path"] == LOCALIZATION)
+        target = next(entry for entry in manifest["targets"] if entry["path"] == LOCALIZATION)
+        identity["size"] += 1
+        target["vanilla_size"] += 1
+        self.fx.write(path, manifest, payloads)
+        selected = manager.select(path)
+        before = self.fx.snapshot()
+        with self.assertRaisesRegex(SafetyError, "saved Localization archive must match"):
+            manager.run("install", selected)
+        self.assertEqual(self.fx.snapshot(), before)
+        self.assertFalse(manager.saved("pending.json").exists())
+
     def test_incomplete_game_update_localization_blocks_all_cleanup(self):
         manager = self.fx.manager()
         manager.run("install", manager.select(self.path))

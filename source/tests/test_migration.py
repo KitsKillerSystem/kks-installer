@@ -11,6 +11,7 @@ from certify_archives import certificate
 from kks_installer.ba2 import BA2, ArchiveError
 from kks_installer.engine import digest
 from kks_installer.migration import CATALOG
+from kks_installer.i18n_baseline import MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 from kks_installer.packages import CONFIG, FONT, LOCALIZATION
 from kks_installer.platforms import SafetyError
 from package_fixture import PackageFixture
@@ -85,11 +86,15 @@ class MigrationTests(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         path.write_bytes(table([(1, b"custom sorting name")]))
         before = self.fx.snapshot()
+        messages = []
+        self.m.log = messages.append
         self.install()
+        self.assertEqual(messages.count(MODIFIED_BASELINE_SAVED), 1)
         first_baseline = self.m._read_state()["active"]["baseline"]
         package, _, _ = self.fx.build(5)
         later = self.m.select(package)
         self.m.run("install", later)
+        self.assertEqual(messages.count(PREVIOUS_KKS_BASELINE), 1)
         self.assertEqual(self.m._read_state()["active"]["baseline"], first_baseline)
         after = self.fx.snapshot()
         (self.fx.game / CONFIG).write_bytes(self.fx.raw_originals[CONFIG])
@@ -312,12 +317,14 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.fx.snapshot(), expected)
 
     def test_play_requires_verified_install_and_never_launches_during_recovery(self):
-        with patch("kks_installer.manager.can_launch", return_value=True), patch("kks_installer.manager.launch_game") as launch:
+        with patch("kks_installer.manager.can_launch", return_value=True), \
+             patch("kks_installer.manager.launch_identity", return_value=("steam", "27263464")), \
+             patch("kks_installer.manager.launch_game") as launch:
             with self.assertRaises(SafetyError):
                 self.m.play()
             self.m.run("install", self.r)
             self.m.play()
-            launch.assert_called_once_with(self.fx.game)
+            launch.assert_called_once_with(self.fx.game, expected_storefront="steam", expected_build="27263464")
             with patch("kks_installer.manager.game_running", return_value=True):
                 with self.assertRaises(SafetyError):
                     self.m.play()
@@ -332,14 +339,15 @@ class MigrationTests(unittest.TestCase):
         root = self.base / "steamapps/common/Fallout76"
         root.mkdir(parents=True)
         manifest = root.parent.parent / "appmanifest_1151340.acf"
-        manifest.write_text('"appid" "1151340"\n"installdir" "Fallout76"')
+        (root / "Fallout76.exe").write_bytes(b"fixture")
+        manifest.write_text('"appid" "1151340"\n"installdir" "Fallout76"\n"StateFlags" "4"\n"buildid" "27263464"')
         with patch("kks_installer.platforms.discover", return_value=[str(root)]), \
              patch("kks_installer.platforms.game_running", return_value=False), \
              patch("kks_installer.platforms.os.startfile") as launch:
             self.assertTrue(can_launch(root))
             launch_game(root)
             launch.assert_called_once_with("steam://rungameid/1151340")
-            manifest.write_text('"appid" "1151340"\n"installdir" "OtherCopy"')
+            manifest.write_text('"appid" "1151340"\n"installdir" "OtherCopy"\n"StateFlags" "4"\n"buildid" "27263464"')
             with self.assertRaises(SafetyError):
                 launch_game(root)
             self.assertEqual(launch.call_count, 1)

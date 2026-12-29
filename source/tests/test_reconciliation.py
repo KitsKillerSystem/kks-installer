@@ -1,15 +1,21 @@
 import tempfile, unittest
 from pathlib import Path
-from kks_installer.packages import ARCHIVES, STRINGS, IDENTITIES
+from unittest.mock import patch
+from certify_archives import certificate
+from kks_installer.ba2 import BA2, hash_file
+from kks_installer.migration import CATALOG, consent_token
+from kks_installer.packages import ARCHIVES, FONT, STRINGS, IDENTITIES
 from kks_installer.platforms import SafetyError
 from package_fixture import PackageFixture
 from test_installer import archive
 
 
-def steam_update(fx):
+def steam_update(fx, *, retained=()):
     for path in IDENTITIES:
         (fx.game / path).write_bytes(("updated identity " + path).encode())
     for path, name in ARCHIVES.items():
+        if path in retained:
+            continue
         archive(
             fx.game / path,
             [
@@ -95,6 +101,72 @@ class ReconciliationTests(unittest.TestCase):
         with self.assertRaises(SafetyError):
             self.m.run("install", new)
         self.assertEqual(before, self.fx.snapshot())
+
+    def test_retained_font_archive_matches_native_identity_across_builds(self):
+        new = self.m.select(steam_update(self.fx, retained=(FONT,)))
+        before = self.fx.snapshot()
+        self.assertEqual(self.m.inspect(new)["status"], "update_available")
+        self.assertEqual(self.fx.snapshot(), before)
+        self.m.run("install", new)
+        self.m.run("repair")
+        self.m.run("restore")
+        self.assertEqual((self.fx.game / FONT).read_bytes(), self.fx.raw_originals[FONT])
+        self.assertEqual(len(self.m._read_state()["retired"]), 1)
+
+    def test_retained_archive_restores_captured_sorter_baseline(self):
+        folder = self.base / "sorter"
+        folder.mkdir()
+        fixture = PackageFixture(folder)
+        manager = fixture.manager()
+        old = manager.select(fixture.a)
+        path = fixture.game / FONT
+        native = certificate(path, old.by_path[FONT])
+        with patch.dict(CATALOG, {old.by_path[FONT]["vanilla_sha256"]: native}):
+            modified = folder / "sorter.ba2"
+            BA2(path).replace_to(modified, {ARCHIVES[FONT]: b"sorter font fixture"})
+            modified.replace(path)
+            original = hash_file(path)
+            first = manager.inspect(old)
+            manager.run("install", old, accept_modifications=first["confirmation_token"])
+            successor = manager.select(steam_update(fixture, retained=(FONT,)))
+            before = fixture.snapshot()
+            preview = manager.inspect(successor)
+            self.assertTrue(preview["baseline_modified"])
+            self.assertEqual(preview["existing_modifications"], [ARCHIVES[FONT]])
+            observed = {target: before.get(target) for target in successor.by_path}
+            unbound_consent = consent_token(fixture.game, successor, observed)
+            with self.assertRaises(SafetyError):
+                manager.run("install", successor, accept_modifications=unbound_consent)
+            self.assertEqual(fixture.snapshot(), before)
+            manager.run("install", successor, accept_modifications=preview["confirmation_token"])
+            self.assertEqual(BA2(path).extract("untouched.dat"), b"unrelated payload")
+            manager.run("restore")
+            self.assertEqual(hash_file(path), original)
+            self.assertEqual(BA2(path).extract(ARCHIVES[FONT]), b"sorter font fixture")
+
+    def test_interrupted_retained_archive_cleanup_resumes_without_old_build_restore(self):
+        for interruption in ("after_cleanup_pending", "retained_archive_restored"):
+            with self.subTest(interruption=interruption):
+                folder = self.base / interruption
+                folder.mkdir()
+                fixture = PackageFixture(folder)
+                manager = fixture.manager()
+                manager.run("install", manager.select(fixture.a))
+                successor = manager.select(steam_update(fixture, retained=(FONT,)))
+
+                def stop(event, data):
+                    if event == interruption:
+                        raise SystemExit("fixture interruption")
+
+                manager.event = stop
+                with self.assertRaises(SystemExit):
+                    manager.run("install", successor)
+                current = fixture.manager()
+                self.assertEqual(current._plan()["schema"], 3)
+                self.assertEqual(current.recover()["status"], "recovered")
+                self.assertEqual((fixture.game / FONT).read_bytes(), fixture.raw_originals[FONT])
+                current.run("install", successor)
+                current.run("restore")
 
     def test_interruption_during_each_cleanup_file_recovers_new_vanilla(self):
         for index in range(3):

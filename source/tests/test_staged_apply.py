@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from kks_installer.engine import VERIFYING_BUILD
 from kks_installer.equipment import FULL, VANILLA
 from kks_installer.perks import ON, OFF
 from kks_installer.ui import App, Configuration
@@ -31,6 +32,7 @@ def installed(configuration=DEFAULT, manifest="installed", **overrides):
 @unittest.skipUnless(os.name == "nt", "Windows installer UI")
 class StagedApplyTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("kks_installer.ui.terms.accepted", return_value=True))
         self.manager_factory = self.enterContext(patch("kks_installer.ui.Manager"))
         self.manager = self.manager_factory.return_value
         self.thread = self.enterContext(patch("kks_installer.ui.threading.Thread"))
@@ -59,6 +61,20 @@ class StagedApplyTests(unittest.TestCase):
     def finish_worker(self):
         self.thread.call_args.kwargs["target"]()
         self.app.pump()
+
+    def test_progress_log_collapses_repeated_messages_within_each_operation(self):
+        def inspect(*args, **kwargs):
+            report = self.manager_factory.call_args.args[1]
+            for line in (VERIFYING_BUILD, VERIFYING_BUILD, "Archive checked", "Archive checked", VERIFYING_BUILD):
+                report(line)
+            return installed()
+
+        self.manager.inspect.side_effect = inspect
+        for expected in (1, 2):
+            self.app.start("check")
+            self.finish_worker()
+            self.assertEqual(self.app.log_lines.count(VERIFYING_BUILD), expected)
+            self.assertEqual(self.app.log_lines.count("Archive checked"), expected)
 
     def test_startup_loads_nondefault_verified_configuration_and_cached_identity(self):
         self.deliver(installed(ALTERNATE))
@@ -194,6 +210,7 @@ class StagedApplyTests(unittest.TestCase):
         self.deliver(installed())
         release = SimpleNamespace(
             manifest_digest="newer", name="KKS update", files={},
+            installer_plate=None,
             manifest={"game": {"language": "en"}, "equipment_naming": {},
                       "perk_cards": {}, "string_modes": {}},
         )

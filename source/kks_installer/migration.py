@@ -62,11 +62,13 @@ def inspect_original(path, target):
     return [a["name"] for a in target["assets"] if hashes[a["name"]] != a["vanilla_sha256"]]
 
 
-def consent_token(root, release, originals):
+def consent_token(root, release, originals, *, projected_archives=None):
     data = {"root": str(root), "manifest": release.manifest_digest,
             "naming": release.naming, "perks": release.perks, "originals": originals}
     if release.manifest["schema"] == 4:
         data.update(food=release.food, junk=release.junk)
+    if projected_archives:
+        data["projected_archives"] = projected_archives
     return digest(json.dumps(data, sort_keys=True).encode())
 
 

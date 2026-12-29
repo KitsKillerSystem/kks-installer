@@ -1,20 +1,18 @@
-# KKS — Kit's Killer System
+# KKSInstaller
 
-Installer 1.10.0 is the current release for the KKS 1.3.0 update.
+KKSInstaller manages signed Kit’s Killer System content packages for Fallout 76 on Windows. It supports Steam and Xbox PC installations. Download the installer and the [content ZIP for your game language](https://www.nexusmods.com/fallout76/mods/4301) separately.
 
-KKS adds custom glyphs, item information, sorting and perk-card descriptions to Fallout 76.
-[Installer 1.10.0 release](https://github.com/KitsKillerSystem/kks-installer/releases/tag/v1.10.0) · [Content on Nexus Mods](https://www.nexusmods.com/fallout76/mods/4301).
+## Offline agreement
 
-Installer 1.10.0 supports thirteen content languages and independent Equipment, Perk, Food and Junk choices. Changes are staged until **Apply Changes**; reverting to installed settings does nothing. Play does not apply drafts.
+Before running KKSInstaller, open [MICROSOFT-RUNTIME-TERMS.txt](MICROSOFT-RUNTIME-TERMS.txt) beside the executable. Inside the installer, choose **Full terms and conditions** to read the same clauses, then **Back to summary** to return. Neither choice accepts the agreement. **I agree** applies to the full terms. Revision MS-4 replaces MS-3, MS-2 and MS-1. The installer asks again when the agreement changes. Decline or close to cancel the action. Check, Restore Baseline and recovery remain available. Changing content or interface language alone does not require renewed agreement.
 
-Close the game, extract the installer ZIP, run KKSInstaller.exe, select the game folder and choose/drop the unopened signed content ZIP. Select options and Install. Match the Steam content language. Restore the verified current baseline before switching languages. Preserve .kks-manager and backups. After a supported game update, choose the new content ZIP; never force an older baseline over updated game files.
+For command-line review run `KKSInstaller.exe --terms --report terms.json`. The report includes summaries in `terms` and the complete numbered clauses in `full_terms` for all five interface languages. To agree, add `--accept-terms SHA256` to an install or repair command using the exact sha256 value from the reviewed file. Agreement is recorded before the operation and persists even if installation fails. Use a separate report path for results. Package verification and detection are available without agreement.
 
-The installer stays offline. UI translations cover English, German, French, Russian and Brazilian Portuguese; content supports all thirteen vanilla languages. Python and xTranslator are not required. Use corrected Polish R003 for Steam build 26054086.
+## Installation
 
-[Release notes](RELEASE_NOTES.md) · [Security review](review/installer-1.10.0/SECURITY_REVIEW.md) · [Build evidence](review/installer-1.10.0/README.md).
+1. Close the game and any other installation managers. Keep the game client from updating during installation.
+2. Select the correct game directory and check it. Drop the complete signed ZIP on the window or use Choose package.
+3. Review the detected build and any changes to existing files. Use Compatibility Mode only after reading the warning. It cannot cover every game update.
+4. Install and keep the recovery folder with that game. To undo changes, select the same installation and use Restore Baseline. If you encounter a path warning, preserve existing backups and seek help before moving anything.
 
-Full suite: 250 tests on 8c9e21a. Final presentation: 26 focused tests with unchanged backend/test proof. Exact EXE checks include historical English migration and corrected Polish installation/update/Repair/Restore. The owner accepted the exact-file 7/70 scan with unresolved warnings and coverage limitations; read the linked security review.
-EXE SHA-256: 5b49321ebb891dc33b80a4af511f5a3b1bfb55f08220a65ee215db189961480f
-Build source: e3760cd115d4852f2ee13384b10788a91afa25c7
-
-No game archives, new content payloads, backups or signing keys belong in this publication.
+See [privacy and recovery](PRIVACY.md), [code signing policy](CODE_SIGNING.md), [build and test instructions](BUILD.md), [license scope](LICENSE-SCOPE.md) and [dependency notices](THIRD-PARTY-NOTICES.md).

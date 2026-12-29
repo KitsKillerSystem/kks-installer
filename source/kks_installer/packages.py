@@ -41,6 +41,9 @@ MAX_MANIFEST = 1024 * 1024
 MAX_SIGNATURE = 16 * 1024
 MAX_ASSET = 256 * 1024 * 1024
 MAX_PACKAGE = 512 * 1024 * 1024
+INSTALLER_PLATE = "presentation/plate.png"
+MAX_INSTALLER_PLATE = 8 * 1024 * 1024
+INSTALLER_PLATE_MIN_VERSION = (1, 10, 1)
 MAX_FILE = 32 * 1024 * 1024 * 1024
 FONT = "Data/SeventySix - Interface_en.ba2"
 RUSSIAN_FONT = "Data/SeventySix - Interface_ru.ba2"
@@ -187,6 +190,16 @@ def hash_size(value):
     integer(value["size"])
 
 
+def plate_metadata(data):
+    demand(
+        33 <= len(data) <= MAX_INSTALLER_PLATE
+        and data[:16] == b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
+        and struct.unpack(">II", data[16:24]) == (1448, 1086),
+        "Installer plate must be a 1448 × 1086 PNG within the size limit",
+    )
+    return {"sha256": digest(data), "size": len(data)}
+
+
 def validate_manifest(m):
     schema = m.get("schema") if isinstance(m, dict) else None
     integer(schema, 1, 4)
@@ -195,8 +208,14 @@ def validate_manifest(m):
         "schema package_type product channel content_version package_revision release_sequence created_utc installer_api minimum_installer_version required_capabilities profile game files targets qa"
         + (" equipment_naming" if schema >= 2 else "")
         + (" perk_cards" if schema >= 3 else "")
-        + (" string_modes" if schema == 4 else ""),
+        + (" string_modes" if schema == 4 else "")
+        + (" installer_plate" if "installer_plate" in m else ""),
     )
+    if "installer_plate" in m:
+        hash_size(m["installer_plate"])
+        integer(m["installer_plate"]["size"], 33, MAX_INSTALLER_PLATE)
+        demand(version(m["minimum_installer_version"]) >= INSTALLER_PLATE_MIN_VERSION,
+               "A package with an installer plate requires KKS Installer 1.10.1 or newer")
     integer(m["installer_api"], INSTALLER_API, INSTALLER_API)
     demand(
         (m["package_type"], m["product"], m["channel"]) == ("kks-content", "KKS", "release")
@@ -468,6 +487,7 @@ class SignedRelease:
         self.raw = raw
         self.signature = signature
         self.manifest_digest = digest(raw)
+        self.installer_plate = None
         self.naming = FULL
         self.perks = ON
         self.food = modes.FOOD_DEFAULT
@@ -671,7 +691,7 @@ def _container(file):
         sig == b"PK\x05\x06"
         and disk == cd_disk == 0
         and disk_n == n
-        and 7 <= n <= 12
+        and 7 <= n <= 13
         and comment == 0,
         "Unsupported, multipart, ZIP64, or malformed ZIP directory",
     )
@@ -692,7 +712,7 @@ def _container(file):
             and name
             in set().union(*(profile_payloads(p) for p in PROFILES))
             | {"manifest.json", "manifest.sig.json"}
-            | {modes.PAYLOAD}
+            | {modes.PAYLOAD, INSTALLER_PLATE}
             | DIRECTORIES,
             "Unexpected, duplicate or unsafe ZIP path",
         )
@@ -716,6 +736,8 @@ def _container(file):
             limit = MAX_SIGNATURE
         elif name == modes.PAYLOAD:
             limit = modes.MAX_PATCH
+        elif name == INSTALLER_PLATE:
+            limit = MAX_INSTALLER_PLATE
         elif name in DIRECTORIES:
             limit = 0
         elif name in {TRANSLATION_PAYLOAD} | {
@@ -731,6 +753,7 @@ def _container(file):
         total += i.file_size
     demand(
         any(profile_payloads(p) | {"manifest.json", "manifest.sig.json"} <= seen for p in PROFILES)
+        and (n <= 12 or INSTALLER_PLATE in seen)
         and total <= MAX_PACKAGE + MAX_MANIFEST + MAX_SIGNATURE,
         "Incomplete or oversized content package",
     )
@@ -786,11 +809,21 @@ def import_package(path, cache, keys=None):
                 raw = z.read("manifest.json")
                 sig = z.read("manifest.sig.json")
                 release = SignedRelease(stage, raw, sig, keys)
+                plate = None
+                expected = set(release.files) | {"manifest.json", "manifest.sig.json"}
+                if "installer_plate" in release.manifest:
+                    expected.add(INSTALLER_PLATE)
                 demand(
                     {i.filename for i in z.infolist() if i.filename not in DIRECTORIES}
-                    == set(release.files) | {"manifest.json", "manifest.sig.json"},
+                    == expected,
                     "ZIP files do not match the signed asset profile",
                 )
+                if INSTALLER_PLATE in expected:
+                    metadata = release.manifest["installer_plate"]
+                    demand(z.getinfo(INSTALLER_PLATE).file_size == metadata["size"],
+                           "Installer plate length disagrees with its signed manifest")
+                    plate = z.read(INSTALLER_PLATE)
+                    demand(plate_metadata(plate) == metadata, "Installer plate checksum failed")
                 for f in release.files.values():
                     info = z.getinfo(f["path"])
                     demand(
@@ -836,6 +869,8 @@ def import_package(path, cache, keys=None):
             sync_directory(cache)
         result = SignedRelease.load(destination, keys)
         result.verify_payloads()
+        # Artwork is used only by this selection in the UI, never cached or restored.
+        result.installer_plate = plate
         return result
     except (OSError, zipfile.BadZipFile, RuntimeError, ValueError) as e:
         if isinstance(e, SafetyError):

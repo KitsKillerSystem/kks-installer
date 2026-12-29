@@ -3,10 +3,13 @@
 from pathlib import Path
 from typing import NamedTuple
 import queue, threading, tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog
 from ._application import APP_VERSION
 from .i18n import translate, load_language, save_language, LANGUAGE_NAMES, CONTENT_HINTS
+from . import dialogs, terms
+from .dialog_copy import CAPTIONS, COMPATIBILITY, MODIFICATIONS, error_description
 from .manager import Manager
+from .engine import VERIFYING_BUILD
 from .platforms import discover
 from .windows_drop import enable_file_drop
 from .equipment import FULL, LABELS
@@ -16,23 +19,23 @@ from .string_modes import FOOD_DEFAULT, JUNK_DEFAULT, FOOD_LABELS, JUNK_LABELS
 BG = "#eee3ca"
 PANEL = "#f7efdf"
 PANEL2 = "#d9cbb0"
-INK = "#242820"
+INK = dialogs.INK
 MUTED = "#605a49"
-GREEN = "#49613d"
+GREEN = dialogs.GREEN
 LINE = "#a99a7c"
-RED = "#9c3b21"
+RED = dialogs.RUST
 ACCENT = "#b65325"
 DARK = "#23271f"
 
+GAME_FOLDER_PROMPT = "Choose the Fallout 76 Steam or Xbox PC Content folder"
 
 
 class _Poster:
-    """One approved image, tiled only through its quiet paper/upper-spine bands."""
+    """Display the default poster or the selected package's verified plate."""
     def __init__(self, root):
         self.root, self.canvases, self.labels = root, [], []
-        original = tk.PhotoImage(file=str(Path(__file__).resolve().parent / "assets" / "halloween-plate.png"))
-        # Separate calls preserve detail; a combined Tk copy would subsample first.
-        self.base = original.zoom(2, 2).subsample(3, 3)
+        self.default = dialogs.default_plate(root)
+        self.base = self.default
         self.image = self.base
         self.size = None
         self.repaint_pending = None
@@ -76,10 +79,29 @@ class _Poster:
     def resize(self, event):
         if event.widget is not self.root or event.width < 400 or event.height < 660:
             return
-        size = (event.width, event.height)
+        self.render(event.width, event.height)
+
+    def show_plate(self, plate):
+        base = self.default
+        if plate is not None:
+            try:
+                original = tk.PhotoImage(master=self.root, data=plate, format="png")
+                base = original.zoom(2, 2).subsample(3, 3)
+            except tk.TclError:
+                pass
+        if base is self.base:
+            return
+        self.base = self.image = base
+        size, self.size = self.size, None
+        if size is not None:
+            self.render(*size)
+        else:
+            self.request_refresh()
+
+    def render(self, width, height):
+        size = (width, height)
         if size == self.size:
             return
-        width, height = size
         result = tk.PhotoImage(width=width, height=height)
         sw, sh = self.base.width(), self.base.height()
         # Preserve the whole left illustration, outer frame and corner leaves.
@@ -132,12 +154,13 @@ class Configuration(NamedTuple):
 
 class App:
     def __init__(self, package=None, game=None, language=None, naming=FULL, perks=ON,
-                 food=FOOD_DEFAULT, junk=JUNK_DEFAULT):
+                 food=FOOD_DEFAULT, junk=JUNK_DEFAULT, compatibility=False):
         self.language = language or load_language()
         self.log_lines = []
         self.status_title_key = "Ready when you are."
         self.primary_key = "Install content"
         self.root = tk.Tk()
+        dialogs.set_window_icon(self.root)
         self.root.title("KKS Installer · " + APP_VERSION)
         width = min(1080, self.root.winfo_screenwidth() - 60)
         height = min(790, self.root.winfo_screenheight() - 80)
@@ -173,6 +196,8 @@ class App:
             "TCombobox", fieldbackground=[("readonly", PANEL), ("disabled", PANEL2)],
             foreground=[("disabled", MUTED)], arrowcolor=[("disabled", MUTED)],
         )
+        style.configure("Vertical.TScrollbar", background=PANEL2, troughcolor=PANEL,
+                        bordercolor=PANEL, arrowcolor=INK, lightcolor=PANEL2, darkcolor=PANEL2)
         style.configure(
             "KKS.Horizontal.TProgressbar",
             troughcolor=PANEL2,
@@ -187,6 +212,7 @@ class App:
         # The approved poster is presentation only. Native controls and actions
         # remain real widgets over the same in-memory background.
         self.poster = _Poster(self.root)
+        self.root.kks_poster = self.poster
         background = tk.Canvas(self.root, highlightthickness=0, borderwidth=0, takefocus=False)
         background.place(x=0, y=0, relwidth=1, relheight=1)
         self.poster.attach(background)
@@ -212,7 +238,7 @@ class App:
         spine_text(232, "CONTENT\nINSTALLER", ("Consolas", 10), PANEL2)
         spine_text(275, "v" + APP_VERSION, ("Consolas", 10), PANEL2)
         spine_text(313, "Language", ("Segoe UI", 9))
-        footer = spine_text(640, "FALLOUT 76\nSTEAM\n13 CONTENT LANGUAGES",
+        footer = spine_text(640, "FALLOUT 76\nSTEAM / XBOX PC\n13 CONTENT LANGUAGES",
                             ("Consolas", 9), PANEL2)
         def place_footer(event):
             spine.coords(footer[0], 26, event.height - 67)
@@ -256,6 +282,13 @@ class App:
         self.browse.pack(side="left", padx=(8, 0))
         self.check = self.button(row, "Check", lambda: self.start("check"))
         self.check.pack(side="left", padx=(6, 0))
+        self.compatibility = tk.BooleanVar(value=compatibility)
+        self.compatibility_toggle = tk.Checkbutton(
+            row, text="Compatibility Mode", variable=self.compatibility, fg=INK,
+            bg=PANEL, selectcolor=PANEL, activebackground=PANEL,
+            command=self.change_compatibility_mode,
+        )
+        self.compatibility_toggle.pack(side="left", padx=(6, 0))
 
         self.label(outer, "02  /  CONTENT PACKAGE", BG).pack(fill="x", pady=(8, 3))
         package_row = tk.Frame(outer, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
@@ -332,8 +365,15 @@ class App:
             state="disabled",
         )
         message_scroll = ttk.Scrollbar(message_row, command=self.status_message.yview)
-        self.status_message.configure(yscrollcommand=message_scroll.set)
-        message_scroll.pack(side="right", fill="y")
+
+        def show_scrollbar(first, last):
+            if float(first) <= 0 and float(last) >= 1:
+                message_scroll.pack_forget()
+            else:
+                message_scroll.set(first, last)
+                message_scroll.pack(side="right", fill="y", before=self.status_message)
+
+        self.status_message.configure(yscrollcommand=show_scrollbar)
         self.status_message.pack(side="left", fill="x", expand=True)
         self.status_text("Select a package to check compatibility.")
         self.progress = ttk.Progressbar(
@@ -359,12 +399,11 @@ class App:
         baseline_help = self.label(launch_row, "Returns KKS-managed files to the state they were in before KKS was installed.", BG)
         baseline_help.configure(wraplength=420, font=("Segoe UI", 9), justify="left")
         baseline_help.pack(side="left", fill="x", expand=True)
-        launch_row.bind(
+        # Translated buttons can change the available width without resizing the row.
+        baseline_help.bind(
             "<Configure>",
-            lambda event: baseline_help.configure(
-                wraplength=max(100, event.width - self.play.winfo_reqwidth()
-                               - self.apply.winfo_reqwidth() - 12)
-            ),
+            lambda event: baseline_help.configure(wraplength=max(100, event.width - 4)),
+            add="+",
         )
         self.label(outer, "ACTIVITY", BG).pack(fill="x", pady=(3, 3))
         self.log = tk.Text(
@@ -476,12 +515,12 @@ class App:
             parent,
             text=text,
             command=command,
-            font=("Segoe UI", 11, "bold" if primary else "normal"),
+            font=("Segoe UI Semibold", 11),
             bg=GREEN if primary else PANEL2,
             fg="#ffffff" if primary else INK,
             activebackground="#344e2f" if primary else "#cabea3",
             activeforeground="#ffffff" if primary else INK,
-            disabledforeground="#767b69",
+            disabledforeground="#d7dbc8" if primary else "#686956",
             relief="flat",
             borderwidth=0,
             padx=17,
@@ -493,7 +532,9 @@ class App:
         self.status_text_key = text
         self.status_message.configure(state="normal")
         self.status_message.delete("1.0", "end")
-        self.status_message.insert("1.0", self.t(text))
+        description = (error_description(text, self.language)
+                       if self.status_title_key == "Needs attention before continuing" else self.t(text))
+        self.status_message.insert("1.0", description)
         self.status_message.configure(state="disabled")
         self.status_message.yview_moveto(0)
 
@@ -583,39 +624,52 @@ class App:
             for b in (self.primary, self.repair, self.restore, self.play, self.apply):
                 b.configure(state="disabled")
 
+    def prompt_open(self):
+        # Combobox popups can hold the grab without a Python widget wrapper.
+        return bool(self.root.tk.call("grab", "current", str(self.root)))
+
     def choose_game(self):
         path = filedialog.askdirectory(
-            title=self.t("Choose the folder containing Fallout76.exe"),
+            parent=self.root, title=self.t(GAME_FOLDER_PROMPT),
             initialdir=self.path.get() or None,
         )
         if path:
             self.path.set(path)
             self.start("check")
 
+    def change_compatibility_mode(self):
+        title, *paragraphs, action = COMPATIBILITY[self.language]
+        if self.compatibility.get() and not dialogs.show(
+            self.root, self.language, "update", title, "\n\n".join(paragraphs),
+            accept=action, cancel=CAPTIONS[self.language]["cancel"],
+        ):
+            self.compatibility.set(False)
+            return
+        if self.path.get():
+            self.start("check")
+
     def choose_package(self):
         path = filedialog.askopenfilename(
-            title=self.t("Choose a complete KKS content ZIP"),
+            parent=self.root, title=self.t("Choose a complete KKS content ZIP"),
             filetypes=[(self.t("KKS content package"), "*.zip")],
         )
         if path:
             self.select_package(path)
 
     def dropped(self, paths):
-        if self.busy:
+        if self.busy or self.prompt_open():
             self.append("Wait for the current operation, then drop the package again.")
             return
         if len(paths) != 1 or Path(paths[0]).suffix.lower() != ".zip":
-            messagebox.showinfo(
-                self.t("Choose one ZIP"), self.t("Drop one complete KKS content ZIP.")
+            dialogs.show(
+                self.root, self.language, "package", self.t("Choose one ZIP"), self.t("Drop one complete KKS content ZIP.")
             )
             return
         self.select_package(paths[0])
 
     def select_package(self, path):
         if not self.path.get():
-            game = filedialog.askdirectory(
-                title=self.t("Choose the folder containing Fallout76.exe")
-            )
+            game = filedialog.askdirectory(parent=self.root, title=self.t(GAME_FOLDER_PROMPT))
             if not game:
                 return
             self.path.set(game)
@@ -626,34 +680,18 @@ class App:
             self.start("recover" if self.last_status == "recovery_required" else "install")
 
     def confirm_modifications(self, resources):
-        dialog = tk.Toplevel(self.root)
-        dialog.title(self.t("Existing interface modifications detected"))
-        dialog.transient(self.root)
-        dialog.grab_set()
-        accepted = [False]
-        text = self.t("KKS found existing modifications in resources it needs to update. These may belong to another interface, sorting, or icon mod.\n\nKKS will preserve your current state as the installation baseline before replacing the resources it requires. Restore Baseline can later return KKS-managed resources to this state.\n\nContinue with KKS installation?")
-        tk.Label(dialog, text=text, wraplength=510, justify="left", padx=20, pady=16).pack()
-        details = tk.Text(dialog, height=5, width=65, wrap="word")
-        details.insert("1.0", "\n".join(resources))
-        details.configure(state="disabled")
-        details.pack(padx=20)
-        buttons = tk.Frame(dialog)
-        buttons.pack(pady=16)
-        def finish(value):
-            accepted[0] = value
-            dialog.destroy()
-        tk.Button(buttons, text=self.t("Continue"), command=lambda: finish(True)).pack(side="left", padx=10)
-        cancel = tk.Button(buttons, text=self.t("Cancel"), command=lambda: finish(False))
-        cancel.pack(side="left", padx=10)
-        cancel.focus_set()
-        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False))
-        dialog.bind("<Escape>", lambda event: finish(False))
-        self.root.wait_window(dialog)
-        return accepted[0]
+        title, *paragraphs, action = MODIFICATIONS[self.language]
+        return dialogs.show(
+            self.root, self.language, "conflict", title, "\n\n".join(paragraphs),
+            accept=action, cancel=CAPTIONS[self.language]["cancel"], details="\n".join(resources),
+        )
 
     def close(self):
+        if self.prompt_open():
+            return
         if self.busy:
-            messagebox.showinfo(
+            dialogs.show(
+                self.root, self.language, "working",
                 self.t("KKS is working"),
                 self.t(
                     "Wait for the operation to finish. If it is interrupted, KKS keeps the recovery journal and backups."
@@ -667,7 +705,7 @@ class App:
             self.root.destroy()
 
     def start(self, action, zip_path=None):
-        if self.busy:
+        if self.busy or self.prompt_open():
             return
         self.configuration_changed()
         if action == "apply" and not self.can_apply():
@@ -678,6 +716,13 @@ class App:
         if not game:
             self.choose_game()
             return
+        if action in ("select", "install", "apply", "repair", "play"):
+            self.busy = True
+            try:
+                if not terms.confirm(self.root, self.language):
+                    return
+            finally:
+                self.busy = False
         self.busy = True
         self.active_action = action
         naming, perks, food, junk = self.pending_selected_configuration
@@ -691,6 +736,7 @@ class App:
             self.entry,
             self.browse,
             self.check,
+            self.compatibility_toggle,
             self.package_button,
             self.primary,
             self.repair,
@@ -711,6 +757,7 @@ class App:
             "KKS is verifying the package, game files and restoration data. Keep Fallout 76 closed during changes."
         )
         selected = self.selected
+        compatibility = self.compatibility.get()
         self.append(
             {
                 "select": "Verifying the selected package…",
@@ -720,13 +767,26 @@ class App:
                 "repair": "Repairing installed content…",
                 "restore": "Restoring the installation baseline…",
                 "recover": "Recovering the interrupted operation…",
-                "play": "Launching Fallout 76 through Steam…",
+                "play": "Checking Fallout 76 before launch…",
             }[action]
         )
 
         def work():
+            build_check_reported = False
+            previous_status = None
+
+            def log_progress(text):
+                nonlocal build_check_reported, previous_status
+                if text == VERIFYING_BUILD:
+                    if build_check_reported:
+                        return
+                    build_check_reported = True
+                if text != previous_status:
+                    self.events.put(("log", text))
+                    previous_status = text
+
             try:
-                manager = Manager(game, lambda text: self.events.put(("log", text)))
+                manager = Manager(game, log_progress, compatibility=compatibility)
                 release = (
                     manager.package(selected)
                     if selected and action not in ("select", "restore", "recover", "repair", "play")
@@ -752,6 +812,7 @@ class App:
                                 "equipment_naming" in release.manifest,
                                 "perk_cards" in release.manifest,
                                 "string_modes" in release.manifest,
+                                release.installer_plate,
                             ),
                         )
                     )
@@ -766,7 +827,7 @@ class App:
                     result = manager.play()
                     self.events.put(("log", result["message"]))
                     result = manager.inspect()
-                    result["play_available"] = False
+                    result["play_available"] = result["installed_play_available"] = False
                 else:
                     consent = None
                     if action in ("install", "apply"):
@@ -799,6 +860,10 @@ class App:
         threading.Thread(target=work, daemon=False).start()
 
     def pump(self):
+        # A queued confirmation must not steal the active prompt's grab.
+        if self.prompt_open():
+            self.root.after(100, self.pump)
+            return
         try:
             while True:
                 kind, data = self.events.get_nowait()
@@ -814,6 +879,7 @@ class App:
                     continue
                 if kind == "selected":
                     self.selected, name, file_count, language = data[:4]
+                    self.poster.show_plate(data[7] if len(data) > 7 else None)
                     self.naming_available = bool(len(data) > 4 and data[4])
                     self.naming_value.set(self.t(LABELS[self.initial_naming] if self.naming_available else LABELS[FULL]))
                     self.perks_available = bool(len(data) > 5 and data[5])
@@ -843,7 +909,7 @@ class App:
                 self.junk_box.configure(state="readonly" if self.string_modes_available else "disabled")
                 self.progress.stop()
                 self.progress.configure(value=0)
-                for w in (self.entry, self.browse, self.check, self.package_button):
+                for w in (self.entry, self.browse, self.check, self.package_button, self.compatibility_toggle):
                     w.configure(state="normal")
                 if kind == "error":
                     self.last_status = None
@@ -912,5 +978,5 @@ class App:
         self.root.mainloop()
 
 
-def launch(package=None, game=None, naming=FULL, perks=ON, food=FOOD_DEFAULT, junk=JUNK_DEFAULT):
-    App(package, game, naming=naming, perks=perks, food=food, junk=junk).run()
+def launch(package=None, game=None, naming=FULL, perks=ON, food=FOOD_DEFAULT, junk=JUNK_DEFAULT, compatibility=False):
+    App(package, game, naming=naming, perks=perks, food=food, junk=junk, compatibility=compatibility).run()

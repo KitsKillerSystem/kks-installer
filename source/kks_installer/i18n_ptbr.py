@@ -1,7 +1,9 @@
 """Brazilian Portuguese UI; game language remains package-bound."""
-from .i18n_baseline import WARNING, HELP
+from .i18n_baseline import WARNING, HELP, MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 
 PTBR = {
+    MODIFIED_BASELINE_SAVED: "As alterações existentes de interface ou ordenação foram salvas. Restaurar estado inicial retorna os arquivos gerenciados pelo KKS a esse estado.",
+    PREVIOUS_KKS_BASELINE: "Uma instalação anterior do KKS foi detectada. O histórico de recuperação foi mantido. Restaurar estado inicial usa o estado registrado para esta versão do jogo.",
     "Language": "Idioma",
     "CONTENT\nINSTALLER": "INSTALADOR\nDE CONTEÚDO",
     "A BETTER-ORDERED WASTELAND.": "ORDEM NA TERRA DEVASTADA.",
@@ -118,10 +120,10 @@ PTBR = {
     "Launching Fallout 76 through Steam…": "Iniciando Fallout 76 pelo Steam…",
     "Fallout 76 launch requested through Steam.": "Inicialização do Fallout 76 solicitada pelo Steam.",
     "Content language: English.": "Idioma do conteúdo: inglês.",
-    "Content language: German. Set Fallout 76 to Deutsch in Steam.": "Conteúdo em alemão. Selecione Deutsch no Steam para Fallout 76.",
-    "Content language: Russian. Set Fallout 76 to Русский in Steam.": "Conteúdo em russo. Selecione Русский no Steam para Fallout 76.",
-    "Content language: French. Set Fallout 76 to Français in Steam.": "Conteúdo em francês. Selecione Français no Steam para Fallout 76.",
-    "Content language: Brazilian Portuguese. Set Fallout 76 to Português (Brasil) in Steam.": "Conteúdo em português brasileiro. Selecione Português (Brasil) no Steam para Fallout 76.",
+    "Content language: German. Set Fallout 76 to Deutsch.": "Conteúdo em alemão. Selecione Deutsch para Fallout 76.",
+    "Content language: Russian. Set Fallout 76 to Русский.": "Conteúdo em russo. Selecione Русский para Fallout 76.",
+    "Content language: French. Set Fallout 76 to Français.": "Conteúdo em francês. Selecione Français para Fallout 76.",
+    "Content language: Brazilian Portuguese. Set Fallout 76 to Português (Brasil).": "Conteúdo em português brasileiro. Selecione Português (Brasil) para Fallout 76.",
 }
 
 PTBR_PREFIXES = {

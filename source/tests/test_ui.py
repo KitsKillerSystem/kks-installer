@@ -45,12 +45,36 @@ class UiTests(unittest.TestCase):
         self.assertEqual(self.app.food_value.get(), FOOD_LABELS["food-v2"])
         self.assertEqual(self.app.junk_value.get(), JUNK_LABELS["glyph"])
 
+    def test_blocked_package_instructions_follow_language_and_keep_diagnostics(self):
+        from kks_installer.dialog_copy import MISSING_GAME, MISSING_PACKAGE
+        from kks_installer.i18n import LANGUAGE_NAMES
+
+        problem = "The KKS package signature is invalid"
+        self.app.events.put(("error", problem))
+        self.app.pump()
+        seen = set()
+        for code in LANGUAGE_NAMES:
+            self.app.language = code
+            self.app.render_language()
+            self.assertIn(self.app.t("Choose package…"), MISSING_PACKAGE[code][1])
+            self.assertIn(self.app.t("Browse…"), MISSING_GAME[code][1])
+            text = self.app.status_message.get("1.0", "end-1c")
+            self.assertIn("Nexus Mods", text)
+            self.assertIn("ZIP", text)
+            self.assertEqual(self.app.log_lines[-1], problem)
+            self.assertEqual(str(self.app.primary["state"]), "disabled")
+            seen.add(text)
+        self.assertEqual(len(seen), len(LANGUAGE_NAMES))
+
     def test_long_error_remains_readable_without_hiding_actions(self):
         message = "A long compatibility failure. " * 60
         self.app.events.put(("error", message))
         self.app.pump()
         self.app.root.update()
-        self.assertEqual(self.app.status_message.get("1.0", "end-1c"), message)
+        displayed = self.app.status_message.get("1.0", "end-1c")
+        self.assertTrue(displayed.startswith(message))
+        self.assertIn("Keep your backups", displayed)
+        self.assertEqual(self.app.log_lines[-1], message)
         self.assertLess(self.app.status_message.yview()[1], 1)
         bottom = self.app.root.winfo_rooty() + self.app.root.winfo_height()
         for widget in (self.app.primary, self.app.repair, self.app.restore, self.app.play, self.app.log):
@@ -71,6 +95,20 @@ class UiTests(unittest.TestCase):
         self.app.pump()
         self.app.path.set("C:\\Another game")
         self.assertEqual(str(self.app.play["state"]), "disabled")
+
+    def test_popup_grab_defers_the_pump_until_dismissed(self):
+        root = self.app.root
+        root.tk.call("toplevel", ".native_popup")
+        try:
+            root.update_idletasks()
+            root.tk.call("grab", "set", ".native_popup")
+            self.app.events.put(("log", "Pending status"))
+            self.app.pump()
+            self.assertNotIn("Pending status", self.app.log_lines)
+        finally:
+            root.tk.call("destroy", ".native_popup")
+        self.app.pump()
+        self.assertIn("Pending status", self.app.log_lines)
 
     def test_confirmation_is_on_ui_thread_and_cancel_is_default(self):
         import threading

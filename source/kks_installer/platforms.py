@@ -9,6 +9,41 @@ class SafetyError(RuntimeError):
     pass
 
 
+PATH_LIMIT = "The game folder path is too long for Windows. Keep the backups and use a shorter library path."
+
+
+def _units(path):
+    return len(str(path).encode("utf-16-le", "surrogatepass")) // 2
+
+
+def check_game_path(path):
+    # Store clients and pre-existing records use ordinary paths. Do not
+    # interpret an inaccessible target as a file that used to be absent.
+    if os.name == "nt" and _units(path) >= 260:
+        raise SafetyError(PATH_LIMIT)
+
+
+def _state_root(root, parts):
+    # Only internal state is eligible for extended-length local paths. Apply
+    # the prefix before walking any components, so checks and writes use the
+    # same namespace. The root kept in the receipts stays unchanged.
+    if os.name != "nt":
+        return root
+    if parts[0] not in (".kks-manager", ".kks-installer-1.0.0"):
+        # An inaccessible historical receipt or pending journal must never
+        # look absent. Unknown namespaces do not receive extended access.
+        if parts[0].casefold().startswith(".kks-"):
+            check_game_path(root.joinpath(*parts))
+        return root
+    if _units(root) < 96:
+        return root
+    if not re.fullmatch("[A-Za-z]:", root.drive) or not root.is_absolute():
+        raise SafetyError(PATH_LIMIT)
+    if any(p.endswith((" ", ".")) or os.path.isreserved(p) for p in (*root.parts[1:], *parts)):
+        raise SafetyError("Unsafe managed path")
+    return Path("\\\\?\\" + str(root))
+
+
 def safe_path(root, relative, *, regular=False):
     root = Path(root).resolve()
     if (
@@ -21,7 +56,9 @@ def safe_path(root, relative, *, regular=False):
     parts = relative.split("/")
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise SafetyError("Unsafe managed path")
-    path = root
+    if parts[0].lower() == "data":
+        check_game_path(root.joinpath(*parts))
+    path = _state_root(root, parts)
     for part in parts:
         path /= part
         if path.exists() or path.is_symlink():
@@ -212,8 +249,13 @@ def discover():
                 )
     found = []
     seen = set()
+    xbox_candidates = [path for path in candidates if (path / "Project76_GamePass.exe").is_file()]
+    from .storefront import xbox_registration, xbox_root_matches
+    registration = xbox_registration() if xbox_candidates else None
     for path in candidates:
-        if (path / "Fallout76.exe").is_file() and (path / "Data").is_dir():
+        if ((path / "Data").is_dir() and (
+                (path / "Fallout76.exe").is_file() or
+                (path in xbox_candidates and xbox_root_matches(path, registration)))):
             resolved = path.resolve()
             key = str(resolved).casefold()
             if key not in seen:
@@ -222,27 +264,59 @@ def discover():
     return found
 
 
-def can_launch(game):
-    """Only the selected, registered Steam installation can use the fixed URI."""
-    root = Path(game).resolve()
-    manifest = root.parent.parent / "appmanifest_1151340.acf"
-    if os.name != "nt" or root.parent.name.casefold() != "common" or not manifest.is_file():
-        return False
+def launch_identity(game):
+    """Return a single registered platform and build, or no safe launch target."""
+    if os.name != "nt":
+        return None
+    from .storefront import STEAM_EXE, XBOX_EXE, registered_steam_build, xbox_registration, xbox_root_matches
+
     try:
-        text = manifest.read_text("utf8", errors="strict")
-        registered = {str(Path(p).resolve()).casefold() for p in discover()}
-    except (OSError, UnicodeError):
-        return False
-    directory = re.search(r'"installdir"\s*"([^"/\\]+)"', text)
-    app = re.search(r'"appid"\s*"(\d+)"', text)
-    return bool(directory and app and app[1] == "1151340" and
-                directory[1].casefold() == root.name.casefold() and
-                str(root).casefold() in registered)
+        root = Path(game).resolve(strict=True)
+        steam = safe_path(root, STEAM_EXE, regular=True).is_file()
+        xbox = safe_path(root, XBOX_EXE, regular=True).is_file()
+        if steam == xbox:
+            return None
+        if xbox:
+            # The signed registration validates the family, application ID and
+            # launcher. Match the selected Content folder to the mounted files.
+            registration = xbox_registration()
+            if xbox_root_matches(root, registration):
+                return "xbox-pc", registration[0]
+            return None
+
+        build = registered_steam_build(root)
+        if build is None:
+            return None
+        # The Steam URI has no directory argument. Refuse ambiguous copies.
+        registered = {
+            Path(folder).resolve() for folder in discover()
+            if (Path(folder) / STEAM_EXE).is_file() and registered_steam_build(Path(folder))
+        }
+        if registered == {root}:
+            return "steam", build
+    except (OSError, RuntimeError, UnicodeError, ValueError):
+        return None
+    return None
 
 
-def launch_game(game):
+def can_launch(game):
+    return launch_identity(game) is not None
+
+
+def launch_game(game, *, expected_storefront=None, expected_build=None):
+    """Only request a fixed storefront target. Never run a file from the game folder."""
+    from .storefront import XBOX_FAMILY
+
+    target = launch_identity(game)
+    if (not target or (expected_storefront is not None and target[0] != expected_storefront)
+            or (expected_build is not None and target[1] != expected_build)):
+        raise SafetyError("The selected installation changed. Check the game folder before launching.")
     if game_running():
         raise SafetyError("Fallout 76 is already running")
-    if not can_launch(game):
-        raise SafetyError("Play is available for the selected registered Steam installation only")
-    os.startfile("steam://rungameid/1151340")
+    try:
+        if target[0] == "xbox-pc":
+            os.startfile("shell:AppsFolder\\" + XBOX_FAMILY + "!Fallout76")
+        else:
+            os.startfile("steam://rungameid/1151340")
+    except OSError as error:
+        raise SafetyError("Windows could not start Fallout 76. Open the selected store and try again.") from error

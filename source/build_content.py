@@ -35,6 +35,8 @@ from kks_installer.packages import (
     ARCHIVES,
     STRINGS,
     IDENTITIES,
+    INSTALLER_PLATE,
+    MAX_INSTALLER_PLATE,
     PAYLOADS,
     validate_manifest,
     import_package,
@@ -44,6 +46,7 @@ from kks_installer.packages import (
     profile_capabilities,
     profile_strings,
     profile_language,
+    plate_metadata,
 )
 
 
@@ -164,6 +167,7 @@ def build(
     equipment_naming=False,
     perk_cards=False,
     string_mode_tables=None,
+    installer_plate=None,
 ):
     game = Path(game)
     payload = Path(payload)
@@ -270,7 +274,7 @@ def build(
                 "%Y-%m-%dT%H:%M:%SZ"
             ),
             "installer_api": 1,
-            "minimum_installer_version": APP_VERSION,
+            "minimum_installer_version": APP_VERSION if installer_plate is not None else "1.10.0",
             "required_capabilities": profile_capabilities(profile),
             "profile": profile,
             "game": {
@@ -334,6 +338,11 @@ def build(
             m.update(schema=4, string_modes=option)
             m["required_capabilities"].append(modes.CAPABILITY)
             files.append(dict(path=modes.PAYLOAD, sha256=digest(mode_payload), size=len(mode_payload)))
+        plate = None
+        if installer_plate is not None:
+            with Path(installer_plate).open("rb") as source:
+                plate = source.read(MAX_INSTALLER_PLATE + 1)
+            m["installer_plate"] = plate_metadata(plate)
         validate_manifest(m)
         if expected_legacy:
             old = json.loads(Path(expected_legacy).read_bytes())
@@ -366,6 +375,8 @@ def build(
         with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             z.writestr("manifest.json", raw)
             z.writestr("manifest.sig.json", json.dumps(envelope, sort_keys=True).encode())
+            if plate is not None:
+                z.writestr(INSTALLER_PLATE, plate)
             for f in files:
                 if mode_payload is not None and f["path"] == modes.PAYLOAD:
                     z.writestr(f["path"], mode_payload)
@@ -418,6 +429,7 @@ def main():
     b.add_argument("--equipment-naming", action="store_true")
     b.add_argument("--perk-cards", action="store_true")
     b.add_argument("--string-modes", help="JSON rows containing food, junk, path for all six STRINGS combinations; paths relative to this JSON")
+    b.add_argument("--installer-plate", help="Optional 1448 × 1086 PNG for the installer interface")
     a = p.parse_args()
     if a.command == "create-key":
         result = create_key(a.key, a.key_id)
@@ -442,6 +454,7 @@ def main():
             equipment_naming=a.equipment_naming,
             perk_cards=a.perk_cards,
             string_mode_tables=load_mode_tables(a.string_modes) if a.string_modes else None,
+            installer_plate=a.installer_plate,
         )
     print(json.dumps(result, indent=2))
 

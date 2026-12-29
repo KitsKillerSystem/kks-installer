@@ -5,7 +5,7 @@ uses the profile-bound transaction engine. Downloads are never needed for
 restoration; signed descriptors and installation-specific backups are retained.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from pathlib import Path
 import json
@@ -16,7 +16,8 @@ import uuid
 from ._application import APP_VERSION
 from .engine import demand, digest, durable_json, sync_directory, verified_copy
 from .ba2 import BA2, hash_file
-from .platforms import safe_path, operation_lock, game_guard, game_running, SafetyError, can_launch, launch_game
+from .platforms import check_game_path
+from .platforms import safe_path, operation_lock, game_guard, game_running, SafetyError, can_launch, launch_game, launch_identity
 from .packages import (
     SignedRelease,
     import_package,
@@ -25,6 +26,7 @@ from .packages import (
     fields,
     integer,
     MAX_MANIFEST,
+    LOCALIZATION,
     ARCHIVES,
     STRINGS,
     archive_members,
@@ -36,7 +38,10 @@ from .managed_engine import ManagedEngine, LegacyDescriptor, LEGACY_STATE
 from .equipment import FULL, NAMING_PROFILES
 from .perks import ON, PERK_PROFILES
 from .migration import inspect_original, consent_token
+from .i18n_baseline import MODIFIED_BASELINE_SAVED, PREVIOUS_KKS_BASELINE
 from .engine import is_digest
+from .storefront import Storefront, XBOX_EXE
+from .checked_writes import CheckedWrites
 
 STATE = ".kks-manager"
 
@@ -118,7 +123,7 @@ def fingerprint(release):
 
 
 class Manager:
-    def __init__(self, game, log=None, *, keys=None, legacy=None, event=None):
+    def __init__(self, game, log=None, *, keys=None, legacy=None, event=None, compatibility=False):
         candidate = Path(game).absolute()
         for parent in (candidate, *candidate.parents):
             if parent.exists():
@@ -131,9 +136,9 @@ class Manager:
         self.root = candidate.resolve()
         demand(
             self.root.is_dir()
-            and self.path("Fallout76.exe").is_file()
+            and (self.path("Fallout76.exe").is_file() or self.path(XBOX_EXE).is_file())
             and self.path("Data", regular=False).is_dir(),
-            "Choose the Fallout 76 folder containing Fallout76.exe and Data",
+            "Choose the Fallout 76 Steam or Xbox PC Content folder",
         )
         self.log = log or (lambda text: None)
         self.keys = keys
@@ -141,6 +146,15 @@ class Manager:
         self.event = event or (lambda *args: None)
         self.state = self.path(STATE, regular=False)
         demand(not self.state.exists() or self.state.is_dir(), "Invalid KKS state folder")
+        pending_build = self.saved("operation-build.json").exists()
+        demand(not (self.path("Fallout76.exe").is_file() and self.path(XBOX_EXE).is_file()),
+               "The selected folder contains both storefront executables")
+        self.storefront = Storefront(self.root, compatibility=compatibility) if (
+            compatibility or pending_build or self.path(XBOX_EXE).is_file()
+        ) else None
+        self.writer = CheckedWrites(self.root, self.state, self.storefront.check_active, self.event) if (
+            self.storefront is not None
+        ) else None
 
     def path(self, relative, regular=True):
         return safe_path(self.root, relative, regular=regular)
@@ -306,7 +320,40 @@ class Manager:
         state_name = (
             LEGACY_STATE if ref["kind"] == "legacy" else STATE + "/installs/" + ref["state"]
         )
-        return ManagedEngine(self.root, release, self.log, state_name=state_name, event=self.event)
+        return self._managed(release, state_name)
+
+    def _managed(self, release, state_name=STATE + "/preflight"):
+        return ManagedEngine(
+            self.root, release, self.log, state_name=state_name, event=self.event,
+            storefront=self.storefront, writer=self.writer,
+        )
+
+    @contextmanager
+    def _guard(self, engine, *, recovering=False):
+        if self.storefront is None:
+            with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
+                yield
+            return
+        record = self.saved("operation-build.json")
+        pending = self.saved("pending.json").exists() or self.writer.pending.exists() or engine.journal_path.exists()
+        demand(recovering or not pending, "Recover the interrupted protected operation first")
+        demand(not pending or record.exists(), "The pending operation needs its recorded build identity")
+        expected = strict_json(bounded_file(record, 4096)) if pending else None
+        demand(not pending or isinstance(expected, dict), "The pending operation needs its recorded build identity")
+        with ExitStack() as stack:
+            # An interrupted operation can resume only on its exact pinned build.
+            # A build record alone never opts a new operation into compatibility.
+            if recovering and pending:
+                stack.callback(setattr, self.storefront, "compatibility", self.storefront.compatibility)
+                self.storefront.compatibility = True
+            observed = stack.enter_context(self.storefront.guard(engine.certified, expected))
+            if expected is None:
+                durable_json(record, observed)
+            try:
+                yield
+            finally:
+                if not (self.saved("pending.json").exists() or self.writer.pending.exists() or engine.journal_path.exists()):
+                    record.unlink(missing_ok=True)
 
     def _locks(self):
         stack = ExitStack()
@@ -329,7 +376,7 @@ class Manager:
     def _historical(self, retired=()):
         legacy_ref = None
         for p in self.root.iterdir():
-            if not p.name.startswith(".kks-") or p.name == STATE:
+            if not p.name.casefold().startswith(".kks-") or p.name == STATE:
                 continue
             checked = self.path(p.name, regular=False)
             demand(checked.is_dir(), "Unexpected KKS state object: " + p.name)
@@ -497,21 +544,66 @@ class Manager:
                 engine._backup_path(record["before"])
         return engine
 
+    def _retained_archive_backup(self, old, target, entry):
+        path = entry["path"]
+        historical = old.certified.by_path.get(path)
+        demand(
+            isinstance(old.certified, SignedRelease) and historical is not None
+            and historical["kind"] == target["kind"] == "archive"
+            and historical["vanilla_sha256"] == target["vanilla_sha256"],
+            "The game update left an archive from a different build in place: " + path,
+        )
+        receipt = old._receipt()["files"][path]
+        demand(
+            entry["before"] == receipt["after"] == old.release.by_path[path]["after_sha256"]
+            and entry["after"] == receipt["before"] and entry["before"] != entry["after"],
+            "Retained archive does not match the previous installation receipt: " + path,
+        )
+        source = old._backup_path(entry["after"])
+        if path == LOCALIZATION:
+            demand(
+                entry["after"] == target["vanilla_sha256"]
+                and historical["vanilla_size"] == target["vanilla_size"] == source.stat().st_size,
+                "The saved Localization archive must match the certified game build",
+            )
+        inspect_original(source, target)
+        return source
+
     def _reconcile_inputs(self, package, ref, *, skip_exe=False):
         old = self._historical_data(ref)
         demand(
             fingerprint(old.release) != fingerprint(package),
             "Reconciliation requires a different certified game baseline",
         )
-        new = ManagedEngine(self.root, package, self.log, state_name=STATE + "/preflight")
-        new._identity(skip_exe=skip_exe)
+        new = self._managed(package)
+        cleanup, restored_archives = [], {}
+        retained_localization = None
+        previous = old.release.by_path.get(LOCALIZATION)
+        target = package.by_path.get(LOCALIZATION)
+        if (previous and target and previous["after_sha256"] != target["vanilla_sha256"]
+                and new.current(LOCALIZATION) == previous["after_sha256"]):
+            entry = {
+                "path": LOCALIZATION, "before": previous["after_sha256"],
+                "after": old._receipt()["files"][LOCALIZATION]["before"],
+            }
+            restored_archives[LOCALIZATION] = self._retained_archive_backup(old, target, entry)
+            retained_localization = (entry["before"], previous["after_size"])
+            cleanup.append(entry)
+        new._identity(skip_exe=skip_exe, retained_localization=retained_localization)
         for path in archive_members(package.manifest["profile"]):
+            if path in restored_archives:
+                continue
             target = package.by_path[path]
             current = new.current(path)
             demand(current is not None, "Required archive is missing: " + path)
             if current != target["vanilla_sha256"] and path in old.release.by_path:
                 previous = old.release.by_path[path]
-                demand(current != previous["after_sha256"] and current != old.certified.by_path[path]["vanilla_sha256"],
+                if current == previous["after_sha256"]:
+                    entry = {"path": path, "before": current, "after": old._receipt()["files"][path]["before"]}
+                    restored_archives[path] = self._retained_archive_backup(old, target, entry)
+                    cleanup.append(entry)
+                    continue
+                demand(current != old.certified.by_path[path]["vanilla_sha256"],
                        "The game update left an old archive in place: " + path)
                 archive = BA2(new.target(path))
                 old_assets = {a["name"]: a["sha256"] for a in previous["assets"]}
@@ -521,7 +613,6 @@ class Manager:
                         demand(h != old_assets[asset["name"]] or h == asset["vanilla_sha256"],
                                "Old KKS resources remain in an updated archive. Verify the game before establishing a new baseline: " + path)
             inspect_original(new.target(path), target)
-        cleanup = []
         for path in sorted(content_strings(package)):
             current = new.current(path)
             target = package.by_path[path]
@@ -535,23 +626,33 @@ class Manager:
                     + path
                 )
             cleanup.append({"path": path, "before": current, "after": after})
-        return old, new, cleanup
+        return old, new, cleanup, restored_archives
 
     def _cleanup(self, plan, *, skip_exe=True):
         """Forward recovery only: never reintroduce an old override on a new build."""
         package = self._release(plan["new"])
         old = self._historical_data(plan["old"])
         engine = self._engine(plan["new"])
-        engine._identity(skip_exe=skip_exe)
-        for path in archive_members(package.manifest["profile"]):
-            demand(
-                engine.current(path) == plan["baseline"]["originals"][path],
-                "New baseline archive changed during reconciliation",
-            )
+        archives = archive_members(package.manifest["profile"])
+        retained = {entry["path"]: entry for entry in plan["cleanup"] if entry["path"] in archives}
+        backups = {path: self._retained_archive_backup(old, package.by_path[path], entry)
+                   for path, entry in retained.items()}
+        previous = old.release.by_path[LOCALIZATION] if LOCALIZATION in retained else None
+        retained_localization = (previous["after_sha256"], previous["after_size"]) if previous else None
+        engine._identity(skip_exe=skip_exe, retained_localization=retained_localization)
+
+        def verify_archives():
+            for path in archives:
+                allowed = {plan["baseline"]["originals"][path]}
+                if path in retained:
+                    allowed.add(retained[path]["before"])
+                demand(engine.current(path) in allowed, "Archive changed during reconciliation: " + path)
+
+        verify_archives()
         for entry in plan["cleanup"]:
             demand(
                 engine.current(entry["path"]) in (entry["before"], entry["after"]),
-                "An outside writer changed a string table during reconciliation",
+                "An outside writer changed a managed file during reconciliation",
             )
             if entry["before"] != entry["after"]:
                 backup = self.saved(
@@ -564,20 +665,22 @@ class Manager:
         for index, entry in enumerate(plan["cleanup"]):
             if entry["before"] == entry["after"] or engine.current(entry["path"]) == entry["after"]:
                 continue
-            engine._identity(skip_exe=True)
-            for path in archive_members(package.manifest["profile"]):
-                demand(
-                    engine.current(path) == plan["baseline"]["originals"][path],
-                    "New game archive changed during cleanup",
-                )
+            engine._identity(skip_exe=True, retained_localization=retained_localization)
+            verify_archives()
             path = self.path(entry["path"])
-            demand(
-                hash_file(path) == entry["before"],
-                "String override changed during cleanup",
-            )
-            path.unlink()
-            sync_directory(path.parent)
-            self.event("override_retired", {"index": index, "path": entry["path"]})
+            if entry["path"] in backups:
+                stage = self.saved(f"preflight/{plan['transaction']}/{index}-{uuid.uuid4().hex}.ba2")
+                verified_copy(backups[entry["path"]], stage, entry["after"])
+                engine._identity(skip_exe=True, retained_localization=retained_localization)
+                verify_archives()
+                demand(hash_file(path) == entry["before"], "Retained archive changed during cleanup")
+                engine._mutate(path, entry["before"], entry["after"], stage)
+                demand(hash_file(path) == entry["after"], "Retained archive restoration failed verification")
+                self.event("retained_archive_restored", {"index": index, "path": entry["path"]})
+            else:
+                demand(hash_file(path) == entry["before"], "String override changed during cleanup")
+                engine._mutate(path, entry["before"], None)
+                self.event("override_retired", {"index": index, "path": entry["path"]})
         self._verify_vanilla(plan, engine)
 
     def _sequence(self, package, state, active=None):
@@ -618,6 +721,8 @@ class Manager:
             "application_version": APP_VERSION,
             "game": str(self.root),
             "game_running": game_running(),
+            "storefront": self.storefront.name if self.storefront else "steam",
+            "compatibility_mode": bool(self.storefront and self.storefront.compatibility),
         }
         if self.saved("pending.json").exists():
             plan = self._plan()
@@ -638,8 +743,8 @@ class Manager:
         if active and selected and fingerprint(self._release(active)) != fingerprint(selected):
             selected.verify_payloads()
             self._sequence(selected, state, active)
-            old, new_engine, cleanup = self._reconcile_inputs(selected, active)
-            migration = new_engine.migration_info(ignore_loose=True)
+            old, new_engine, cleanup, restored = self._reconcile_inputs(selected, active)
+            migration = new_engine.migration_info(ignore_loose=True, restored_archives=restored)
             return dict(
                 result,
                 status="update_available",
@@ -652,10 +757,15 @@ class Manager:
                 qa_status=selected.manifest["qa"]["status"],
                 existing_modifications=migration["overlaps"],
                 baseline_modified=migration["modified"],
-                confirmation_token=consent_token(self.root, selected, migration["originals"]),
+                confirmation_token=consent_token(
+                    self.root, selected, migration["originals"],
+                    projected_archives=migration["projected_archives"],
+                ),
                 message="The new game baseline is verified. Install will retire "
-                + str(sum(e["before"] != e["after"] for e in cleanup))
-                + " old KKS string overrides, preserve the old backups, and install this complete package. No old game archives will be restored.",
+                + str(sum(e["before"] != e["after"] and e["path"] not in restored for e in cleanup))
+                + " old KKS string overrides, preserve the old backups, and install this complete package."
+                + (" Retained KKS archives with unchanged native identity will return to their recorded pre-KKS state first."
+                   if restored else ""),
             )
         current = None
         if active:
@@ -723,9 +833,7 @@ class Manager:
                         message="This complete package can be installed directly; intermediate updates are not required.",
                     )
             else:
-                selected_engine = ManagedEngine(
-                    self.root, selected, self.log, state_name=STATE + "/preflight"
-                )
+                selected_engine = self._managed(selected)
                 selected_engine._identity()
                 selected_engine._validate_current(None)
                 migration = selected_engine.migration_info()
@@ -735,7 +843,11 @@ class Manager:
                 self._sequence(selected, state)
                 result.update(
                     status="ready",
-                    message="The selected package matches this game and is ready to install.",
+                    message=(
+                        "Compatibility Mode verified the selected signed package and required game files."
+                        if self.storefront and self.storefront.compatibility else
+                        "The selected package matches this game and is ready to install."
+                    ),
                 )
             result.update(
                 selected_content=selected.name,
@@ -760,7 +872,9 @@ class Manager:
         result["installed_play_available"] = (
             result.get("installed_verified", False)
             and (selected is None or selected.manifest_digest == result.get("installed_manifest"))
-            and not result["game_running"] and can_launch(self.root)
+            and not result["game_running"]
+            and not self.saved("checked-move/pending.json").exists()
+            and can_launch(self.root)
         )
         result["play_available"] = (
             result["status"] == "installed" and result["installed_play_available"]
@@ -770,14 +884,20 @@ class Manager:
     def play(self):
         with self._locks():
             demand(not game_running(), "Fallout 76 is already running")
+            target = launch_identity(self.root)
             result = self.inspect()
             demand(result.get("play_available"), "Check and finish installation or recovery before launching Fallout 76")
-            launch_game(self.root)
-        return {"status": "launched", "message": "Fallout 76 launch requested through Steam."}
+            platform = result["storefront"]
+            demand(target and target[0] == platform,
+                   "The selected installation changed. Check the game folder before launching.")
+            launch_game(self.root, expected_storefront=platform, expected_build=target[1])
+        message = ("Fallout 76 launch requested through Xbox PC." if platform == "xbox-pc"
+                   else "Fallout 76 launch requested through Steam.")
+        return {"status": "launched", "storefront": platform, "message": message}
 
-    def _preflight_output(self, package, old, tx, cleanup=None):
+    def _preflight_output(self, package, old, tx, cleanup=None, restored_archives=None):
         package.verify_payloads()
-        originals, outputs = {}, {}
+        originals, sources, outputs = {}, {}, {}
         overlaps = []
         migrated = bool(old and old.baseline_context is not None)
         old_receipt = old._receipt() if old else None
@@ -788,9 +908,12 @@ class Manager:
             if t["path"] in cleaned:
                 original = cleaned[t["path"]]
             originals[t["path"]] = original
-            src = (old._backup_path(original) if old and t["path"] in old.release.by_path and original
-                   else self.path(t["path"]))
+            src = (restored_archives or {}).get(t["path"])
+            if src is None:
+                src = (old._backup_path(original) if old and t["path"] in old.release.by_path and original
+                       else self.path(t["path"]))
             if original is not None:
+                sources[t["path"]] = src
                 overlaps.extend(inspect_original(src, t))
                 migrated |= original != t["vanilla_sha256"]
             if t["kind"] == "loose":
@@ -808,12 +931,13 @@ class Manager:
                        "The package output does not match this installer writer. Existing KKS was not removed")
             outputs[t["path"]] = stage
         self.event("outputs_verified", tx)
-        return {"originals": originals, "outputs": outputs, "overlaps": overlaps, "migrated": migrated}
+        return {"originals": originals, "sources": sources, "outputs": outputs,
+                "overlaps": overlaps, "migrated": migrated}
 
     def _current(self, path):
         return hash_file(self.path(path)) if self.path(path).is_file() else None
 
-    def _capture_context(self, ref, prepared, old):
+    def _capture_context(self, ref, prepared):
         """Back up all originals and prove all outputs BEFORE restoring an old install."""
         engine = self._engine(ref)
         files = {}
@@ -821,8 +945,7 @@ class Manager:
             path = target["path"]
             original = prepared["originals"][path]
             if original is not None:
-                src = (old._backup_path(original) if old and path in old.release.by_path else self.path(path))
-                engine._backup(src, original)
+                engine._backup(prepared["sources"][path], original)
             after = target["after_sha256"]
             if target["kind"] == "archive":
                 stage = prepared["outputs"][path]
@@ -850,7 +973,7 @@ class Manager:
             p,
             "schema root installation_id transaction operation phase old new before baseline cleanup",
         )
-        integer(p["schema"], 2, 2)
+        integer(p["schema"], 2, 3)
         token(p["installation_id"])
         token(p["transaction"])
         demand(
@@ -901,19 +1024,21 @@ class Manager:
                 fingerprint(old_descriptor) != fingerprint(descriptor),
                 "Reconciliation did not change game baseline",
             )
-            demand(
-                type(p["cleanup"]) is list and len(p["cleanup"]) == 3,
-                "Invalid cleanup plan",
-            )
+            strings = set(content_strings(descriptor))
+            archives = set(archive_members(descriptor.manifest["profile"]))
+            demand(type(p["cleanup"]) is list and len(strings) <= len(p["cleanup"]) <= len(strings) + len(archives),
+                   "Invalid cleanup plan")
             seen = set()
+            historical = self._historical_data(p["old"]) if p["schema"] == 3 else None
             for e in p["cleanup"]:
                 fields(e, "path before after")
                 path = e["path"]
-                demand(
-                    path in content_strings(descriptor) and path not in seen,
-                    "Invalid cleanup target",
-                )
+                demand(path not in seen and (path in strings or (historical and path in archives)),
+                       "Invalid cleanup target")
                 seen.add(path)
+                if path in archives:
+                    self._retained_archive_backup(historical, descriptor.by_path[path], e)
+                    continue
                 allowed = (None, descriptor.by_path[path]["vanilla_sha256"])
                 demand(
                     e["after"] in allowed,
@@ -925,9 +1050,11 @@ class Manager:
                         and e["before"] == old_descriptor.by_path[path]["after_sha256"],
                         "Cleanup does not own these old bytes",
                     )
+            demand(strings <= seen and bool(seen - strings) == (p["schema"] == 3),
+                   "Cleanup targets do not match the recovery plan schema")
         else:
             demand(
-                p["cleanup"] is None and p["phase"] != "cleanup_pending",
+                p["schema"] == 2 and p["cleanup"] is None and p["phase"] != "cleanup_pending",
                 "Unexpected cleanup operation",
             )
             if p["new"] and p["old"]:
@@ -1017,6 +1144,8 @@ class Manager:
         return state
 
     def _publish(self, plan, state, outcome):
+        if self.storefront is not None:
+            self.storefront.check_active()
         self.event("before_state_publish", plan)
         durable_json(self.saved("installation.json"), state)
         self.event("after_state_publish", plan)
@@ -1038,6 +1167,10 @@ class Manager:
             selected = self.package(
                 selected.manifest_digest if isinstance(selected, SignedRelease) else selected
             ).with_features(naming=naming, perks=perks, food=food, junk=junk)
+            # Finish this check before restoring an existing profile or
+            # writing the outer transaction, including a language change.
+            for target in selected.targets:
+                check_game_path(self.root / target["path"])
         with self._locks():
             demand(
                 not self.saved("pending.json").exists(),
@@ -1076,22 +1209,24 @@ class Manager:
                         fingerprint(old.release) == fingerprint(selected),
                         "Different game baseline: old archives will not be restored onto updated game files",
                     )
-                identity_engine = ManagedEngine(
-                    self.root, selected, self.log, state_name=STATE + "/preflight"
-                )
+                identity_engine = self._managed(selected)
             else:
                 identity_engine = old
             # On the same certified baseline, the current owner authenticates
             # its patched Localization archive. Incoming content may have a
             # different after-hash; it is checked normally after old restoration.
             identity_check = old if old and not reconcile else identity_engine
-            identity_check._identity()
-            with game_guard(self.path("Fallout76.exe"), identity_engine.executable_hash()):
-                identity_check._identity(skip_exe=True)
-                cleanup = None
+            if reconcile:
+                self._reconcile_inputs(selected, active)
+            else:
+                identity_check._identity()
+            with self._guard(identity_engine):
+                if not reconcile:
+                    identity_check._identity(skip_exe=True)
+                cleanup, restored_archives = None, {}
                 if reconcile:
-                    _, _, cleanup = self._reconcile_inputs(selected, active, skip_exe=True)
-                    migration = identity_engine.migration_info(ignore_loose=True)
+                    _, _, cleanup, restored_archives = self._reconcile_inputs(selected, active, skip_exe=True)
+                    migration = identity_engine.migration_info(ignore_loose=True, restored_archives=restored_archives)
                 elif old:
                     old._identity(skip_exe=True)
                     old._validate_current(old._receipt())
@@ -1099,7 +1234,11 @@ class Manager:
                     identity_engine._validate_current(None)
                     migration = identity_engine.migration_info()
                 if (not old or reconcile) and migration["overlaps"]:
-                    demand(accept_modifications == consent_token(self.root, selected, migration["originals"]),
+                    expected = consent_token(
+                        self.root, selected, migration["originals"],
+                        projected_archives=migration["projected_archives"],
+                    )
+                    demand(accept_modifications == expected,
                            "Existing modifications overlap KKS resources. Check the installation and confirm the exact baseline before continuing.")
                 free = shutil.disk_usage(self.root).free
                 total = sum(
@@ -1113,9 +1252,12 @@ class Manager:
                 tx = uuid.uuid4().hex
                 if operation != "restore":
                     selected.prepare_features(self.root)
-                    prepared = self._preflight_output(selected, None if reconcile else old, tx, cleanup)
+                    prepared = self._preflight_output(
+                        selected, None if reconcile else old, tx, cleanup, restored_archives,
+                    )
                     if not old or reconcile:
-                        demand({p: identity_engine.current(p) for p in selected.by_path} == migration["originals"],
+                        demand({p: identity_engine.current(p) for p in selected.by_path} == migration["originals"]
+                               and all(prepared["originals"][p] == h for p, h in migration["projected_archives"].items()),
                                "Files changed after migration confirmation")
                 if state["installation_id"] is None:
                     state["installation_id"] = uuid.uuid4().hex
@@ -1194,9 +1336,9 @@ class Manager:
                 if new is not None and selected.manifest["schema"] == 4:
                     new = dict(new, food=selected.food, junk=selected.junk)
                 if new is not None and prepared["migrated"]:
-                    self._capture_context(new, prepared, None if reconcile else old)
+                    self._capture_context(new, prepared)
                 plan = {
-                    "schema": 2,
+                    "schema": 3 if restored_archives else 2,
                     "root": str(self.root),
                     "installation_id": state["installation_id"],
                     "transaction": tx,
@@ -1234,6 +1376,11 @@ class Manager:
                     engine._run_locked("repair" if operation == "repair" else "install")
                     self._verify_installed(new, skip_exe=True)
                     self._publish(plan, self._after_state(plan, True), "installed")
+                    if operation == "install":
+                        if active:
+                            self.log(PREVIOUS_KKS_BASELINE)
+                        elif prepared["migrated"]:
+                            self.log(MODIFIED_BASELINE_SAVED)
                     return {
                         "status": "installed",
                         "message": engine.release.name + " installed and verified.",
@@ -1287,20 +1434,24 @@ class Manager:
             new if plan["phase"] == "install_pending" or plan["operation"] == "reconcile" else old
         )
         demand(owner is not None, "Recovery has no owning phase")
-        owner._identity(skip_exe=skip_exe)
         if plan["operation"] == "reconcile" and plan["phase"] in (
             "cleanup_pending",
             "vanilla_committed",
         ):
+            if self.writer is not None:
+                self.writer.recover(plan["cleanup"] if plan["phase"] == "cleanup_pending" else ())
             self._cleanup(plan, skip_exe=skip_exe)
             self._publish(plan, self._after_state(plan, False), "recovered_new_vanilla")
             return {
                 "status": "recovered",
-                "message": "The new game baseline is verified and old KKS overrides are retired. Select the new package to install; historical backups were not restored.",
+                "message": "The new game baseline is verified and old KKS overrides are retired. Select the new package to install.",
             }
         if owner.journal_path.exists():
             owner._recover_locked()
             self.event("phase_recovered", plan)
+        elif self.writer is not None:
+            self.writer.recover(())
+        owner._identity(skip_exe=skip_exe)
         receipt = owner._receipt()
         if plan["operation"] == "repair" and receipt and receipt["status"] == "installed":
             owner._validate_current(receipt)
@@ -1349,22 +1500,32 @@ class Manager:
                     else plan["old"]
                 )
                 engine = self._engine(ref)
-                engine._identity()
-                with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
+                cleanup_pending = plan["operation"] == "reconcile" and plan["phase"] in (
+                    "cleanup_pending", "vanilla_committed",
+                )
+                if cleanup_pending and self.storefront is None:
+                    executable = self.path("Fallout76.exe")
+                    demand(executable.is_file() and hash_file(executable) == engine.executable_hash(),
+                           "Unsupported or changed game build: Fallout76.exe")
+                elif self.storefront is None:
+                    engine._identity()
+                with self._guard(engine, recovering=True):
                     return self._recover_locked(skip_exe=True)
             state = self._read_state()
             ref = self._owners(state)
             if ref:
                 engine = self._engine(ref)
                 if engine.journal_path.exists():
-                    engine._identity()
-                    with game_guard(self.path("Fallout76.exe"), engine.executable_hash()):
-                        engine._identity(skip_exe=True)
+                    if self.storefront is None:
+                        engine._identity()
+                    with self._guard(engine, recovering=True):
                         engine._recover_locked()
                     return {
                         "status": "recovered",
                         "message": "The interrupted managed operation was recovered.",
                     }
+            demand(self.writer is None or not self.writer.pending.exists(),
+                   "The protected move has no matching recovery journal")
             return {
                 "status": "no_recovery_needed",
                 "message": "There is no pending recovery.",
